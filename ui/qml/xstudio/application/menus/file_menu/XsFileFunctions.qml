@@ -145,7 +145,6 @@ Item {
                 "Session File Modified",
                 "Session file \"" + sessionPath + "\" has been modified by something else, do you want to overwrite?",
                 ["Cancel", "Overwrite", "Save As..."],
-                ["Cancel", "Overwrite", "Save As..."],
                 chaserFunc
                 )
         } else {

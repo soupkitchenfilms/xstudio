@@ -3,6 +3,7 @@ import QtQuick
 import QtQuick.Layouts
 import QtQuick.Dialogs
 import QtQuick.Controls.Basic
+import Qt.labs.platform as Platform
 
 import QuickFuture 1.0
 import QuickPromise 1.0
@@ -80,6 +81,32 @@ Item {
     }
 
     Component {
+        id: widgetSaveDialog
+
+        Platform.FileDialog {
+            id: saveDialog
+
+            // Qt 6.5's Quick fallback uses an Open button and mishandles
+            // typed save filenames.
+            fileMode: Platform.FileDialog.SaveFile
+            options: Platform.FileDialog.DontUseNativeDialog
+
+            property alias currentFolder: saveDialog.folder
+            property var chaser
+            signal resultSignal(variant _path, variant _folder, variant _chaser)
+
+            onAccepted: {
+                resultSignal(file, folder, chaser)
+                file_dlg_loader.sourceComponent = undefined
+            }
+            onRejected: {
+                resultSignal(false, undefined, chaser)
+                file_dlg_loader.sourceComponent = undefined
+            }
+        }
+    }
+
+    Component {
         id: folderDialog
 
         FolderDialog {
@@ -110,13 +137,15 @@ Item {
         selectMultiple,
         chaser) {
 
-        file_dlg_loader.sourceComponent = fileDialog
+        const useWidgetSaveDialog = !selectExisting && Qt.platform.os === "linux"
+        file_dlg_loader.sourceComponent = useWidgetSaveDialog ? widgetSaveDialog : fileDialog
         file_dlg_loader.item.resultSignal.connect(resultCallback)
         file_dlg_loader.item.currentFolder = folder
         file_dlg_loader.item.title = title
         file_dlg_loader.item.defaultSuffix = defaultSuffix ? defaultSuffix : ""
         file_dlg_loader.item.nameFilters = nameFilters
-        file_dlg_loader.item.fileMode = selectExisting ? (selectMultiple ? FileDialog.OpenFiles : FileDialog.OpenFile) : FileDialog.SaveFile
+        if (!useWidgetSaveDialog)
+            file_dlg_loader.item.fileMode = selectExisting ? (selectMultiple ? FileDialog.OpenFiles : FileDialog.OpenFile) : FileDialog.SaveFile
         file_dlg_loader.item.chaser = chaser
         file_dlg_loader.item.open()
     }
