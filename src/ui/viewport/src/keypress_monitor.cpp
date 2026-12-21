@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
+#include <algorithm>
+#include <tuple>
 #include <caf/actor_registry.hpp>
 
 #include "xstudio/ui/viewport/keypress_monitor.hpp"
@@ -81,9 +83,6 @@ KeypressMonitor::KeypressMonitor(caf::actor_config &cfg) : caf::event_based_acto
             if (Hotkey::key_names.find(key) == Hotkey::key_names.end()) {
                 extra_key_names_[key] = key_text;
             }
-            last_key_context_ = context;
-            last_key_window_  = window;
-
             if (actor_grabbing_all_keyboard_input_) {
                 anon_mail(key_down_atom_v, key, context, auto_repeat)
                     .send(actor_grabbing_all_keyboard_input_);
@@ -330,32 +329,56 @@ KeypressMonitor::KeypressMonitor(caf::actor_config &cfg) : caf::event_based_acto
                 xstudio_error::error, "Invalid hotkey name '" + hotkey_name + "'");
         },
 
-        // SKF 0023: fire a hotkey by name, as if its keys went down and came up
-        // (the same held-keys path a real key event takes, in the context / window
-        // of the last real key event). For remote controls (Stream Deck) where
-        // injecting keystrokes is not possible (Wayland) or not wanted. Ignored
-        // while an actor grabs all keyboard input, as a real key would be.
+        [=](hotkey_atom,
+            const std::string &context,
+            const std::string &window,
+            const std::string &name) {
+            if (focus_context_ != context || focus_window_ != window || window_name_ != name)
+                ++focus_generation_;
+            focus_context_ = context;
+            focus_window_ = window;
+            window_name_ = name;
+        },
+
         [=](hotkey_atom, const std::string &hotkey_name, const bool fire) -> result<bool> {
-            for (const auto &p : active_hotkeys_) {
-                if (p.second.hotkey_name() != hotkey_name)
+            bool found = false;
+            std::vector<NamedOwner> owners;
+            for (const auto &[id, hotkey] : active_hotkeys_) {
+                if (hotkey.hotkey_name() != hotkey_name)
                     continue;
-                if (!fire)
-                    return false;
-                std::set<int> keys;
-                for (const auto &m : Hotkey::key_to_modifier)
-                    if ((p.second.modifiers() & m.second) == m.second)
-                        keys.insert(m.first);
-                keys.insert(p.second.key_id());
-                const auto saved = held_keys_;
-                held_keys_       = keys;
-                held_keys_changed(last_key_context_, false, last_key_window_);
-                held_keys_.clear();
-                held_keys_changed(last_key_context_, false, last_key_window_);
-                held_keys_ = saved;
-                return true;
+                found = true;
+                auto candidates = hotkey.named_owners(focus_context_, focus_window_);
+                for (const auto &[priority, address] : candidates) {
+                    if (auto actor = caf::actor_cast<caf::actor>(address))
+                        owners.push_back({priority, id, actor});
+                }
+                if (!candidates.empty() &&
+                    candidates.front().first != Hotkey::Priority::Exclusive) {
+                    if (auto model = system().registry().get<caf::actor>(
+                            global_ui_model_data_registry)) {
+                        const auto best = std::min_element(
+                            candidates.begin(), candidates.end(),
+                            [](const auto &a, const auto &b) { return a.first < b.first; });
+                        owners.push_back({best->first, id, model, NamedOwner::MenuLookup});
+                    }
+                }
             }
-            return make_error(
-                xstudio_error::error, "Invalid hotkey name '" + hotkey_name + "'");
+            if (!found)
+                return make_error(
+                    xstudio_error::error, "Invalid hotkey name '" + hotkey_name + "'");
+            if (!fire || focus_context_.empty() || focus_window_.empty() ||
+                focus_context_ == "configuration" || actor_grabbing_all_keyboard_input_)
+                return false;
+
+            // Try the most specific owner first. Equal priorities retain UUID and
+            // registration order. Only the first owner that accepts gets a pulse.
+            std::stable_sort(owners.begin(), owners.end(), [](const auto &a, const auto &b) {
+                return std::tie(a.priority, a.kind) < std::tie(b.priority, b.kind);
+            });
+            std::reverse(owners.begin(), owners.end());
+            auto reply = make_response_promise<bool>();
+            try_named_owner(std::move(owners), focus_generation_, reply);
+            return reply;
         },
 
         [=](keypress_monitor::hotkey_event_atom,
@@ -387,6 +410,69 @@ KeypressMonitor::KeypressMonitor(caf::actor_config &cfg) : caf::event_based_acto
         [=](const error &err) mutable {
             utility::log_caf_error(err);
         });
+}
+
+void KeypressMonitor::try_named_owner(
+    std::vector<NamedOwner> owners,
+    size_t focus_generation,
+    caf::typed_response_promise<bool> reply) {
+    if (focus_generation != focus_generation_ || actor_grabbing_all_keyboard_input_) {
+        reply.deliver(false);
+        return;
+    }
+    while (!owners.empty()) {
+        const auto &candidate = owners.back();
+        const auto it = active_hotkeys_.find(candidate.id);
+        if (candidate.actor && it != active_hotkeys_.end()) {
+            const auto current = it->second.named_owners(focus_context_, focus_window_);
+            if (candidate.kind != NamedOwner::Direct) {
+                if (std::any_of(current.begin(), current.end(), [&](const auto &entry) {
+                        return entry.first == candidate.priority;
+                    }))
+                    break;
+            } else if (std::find(current.begin(), current.end(), Hotkey::NamedOwner{
+                           candidate.priority, candidate.actor.address()}) != current.end()) {
+                break;
+            }
+        }
+        owners.pop_back();
+    }
+    if (owners.empty()) {
+        reply.deliver(false);
+        return;
+    }
+    const auto owner = owners.back();
+    owners.pop_back();
+    // A dead or slow owner passes the pulse on to the next one.
+    auto rest = std::make_shared<std::vector<NamedOwner>>(std::move(owners));
+    const auto next = [this, focus_generation, reply, rest](const caf::error &err) mutable {
+        spdlog::debug("{} {}", __PRETTY_FUNCTION__, to_string(err));
+        try_named_owner(std::move(*rest), focus_generation, reply);
+    };
+    if (owner.kind == NamedOwner::MenuLookup) {
+        mail(hotkey_atom_v, owner.id)
+            .request(owner.actor, std::chrono::seconds(2))
+            .then(
+                [this, owner, focus_generation, reply, rest](
+                    const utility::UuidActorVector &items) mutable {
+                    for (auto it = items.rbegin(); it != items.rend(); ++it)
+                        rest->push_back(
+                            {owner.priority, owner.id, it->actor(), NamedOwner::MenuItem});
+                    try_named_owner(std::move(*rest), focus_generation, reply);
+                },
+                next);
+    } else {
+        mail(hotkey_atom_v, owner.id, focus_context_, window_name_, focus_window_)
+            .request(owner.actor, std::chrono::seconds(2))
+            .then(
+                [this, focus_generation, reply, rest](bool handled) mutable {
+                    if (handled)
+                        reply.deliver(true);
+                    else
+                        try_named_owner(std::move(*rest), focus_generation, reply);
+                },
+                next);
+    }
 }
 
 void KeypressMonitor::apply_hotkey_overrides(const utility::Uuid &hotkey_id) {

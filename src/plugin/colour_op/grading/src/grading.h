@@ -52,7 +52,7 @@ class GradingTool : public plugin::StandardPlugin {
         const utility::Uuid &attribute_uuid, const int role) override;
 
     void register_hotkeys() override;
-    void hotkey_pressed(const utility::Uuid &hotkey_uuid, const std::string &context, const std::string &window) override;
+    bool hotkey_pressed(const utility::Uuid &hotkey_uuid, const std::string &context, const std::string &window) override;
 
     bool pointer_event(const ui::PointerEvent &e) override;
 

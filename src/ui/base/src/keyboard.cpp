@@ -39,6 +39,8 @@ bool Hotkey::update(const Hotkey &o, const bool update_sequence) {
         modifiers_   = o.modifiers_;
         auto_repeat_ = o.auto_repeat_;
     }
+    for (const auto &[watcher, context] : o.watcher_contexts_)
+        watcher_contexts_[watcher] = context;
     for (const auto &p : o.watchers_) {
         bool match = false;
         for (auto &q : watchers_) {
@@ -104,6 +106,30 @@ void Hotkey::update_state(
     }
 }
 
+std::vector<Hotkey::NamedOwner>
+Hotkey::named_owners(const std::string &context, const std::string &window) const {
+    std::vector<NamedOwner> result;
+    if (pressed_)
+        return result;
+
+    for (const auto &watcher : exclusive_watchers_) {
+        if (caf::actor_cast<caf::actor>(watcher))
+            return {{Priority::Exclusive, watcher}};
+    }
+    for (const auto &watcher : watchers_) {
+        const auto it = watcher_contexts_.find(watcher);
+        if (it == watcher_contexts_.end()) {
+            result.emplace_back(Priority::Backend, watcher);
+        } else if (it->second.second == window) {
+            if (it->second.first == context)
+                result.emplace_back(Priority::Context, watcher);
+            else if (it->second.first == "any")
+                result.emplace_back(Priority::Window, watcher);
+        }
+    }
+    return result;
+}
+
 void Hotkey::notify(
     const std::string &context,
     const std::string &window,
@@ -160,6 +186,7 @@ void Hotkey::exclusive_watcher(caf::actor_addr w, bool watch) {
 }
 
 void Hotkey::watcher_died(caf::actor_addr &watcher) {
+    watcher_contexts_.erase(watcher);
     auto p = watchers_.begin();
     while (p != watchers_.end()) {
         if (*p == watcher) {

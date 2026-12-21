@@ -16,6 +16,7 @@
 #include <GL/gl.h>
 #endif
 #include <mutex>
+#include <set>
 #include <atomic>
 #include <deque>
 #include <vector>
@@ -38,12 +39,10 @@ struct HDRMetadata {
     _BMDColorspace colourspace_              = {bmdColorspaceRec709};
     std::array<double, 8> referencePrimaries = {
         0.708, 0.292, 0.170, 0.797, 0.131, 0.046, 0.3127, 0.3290};
-    std::array<double, 4> luminanceSettings = {
-        1000.0, // HDRMaxDisplayMasteringLuminance
-        0.0005, // HDRMinDisplayMasteringLuminance
-        1000.0, // HDRMaximumContentLightLevel
-        400.0   // HDRMaximumFrameAverageLightLevel
-    };
+    double min_mastering_luminance = 0.0005;
+    double max_mastering_luminance = 1000.0;
+    double max_content_light_level = 1000.0;
+    double max_frame_average_light_level = 400.0;
 };
 
 class BMDecklinkPlugin;
@@ -86,7 +85,7 @@ class MockDecklinkOutput {
         return std::vector<std::string>({"1920x1080", "3840x2160"});
     }
 
-    void set_hdr_metadata(const HDRMetadata &) {}
+    void set_hdr_metadata(const HDRMetadata &, const std::string &) {}
 };
 
 class DecklinkOutput {
@@ -105,7 +104,8 @@ class DecklinkOutput {
     void StartStop();
 
     void fill_decklink_video_frame(IDeckLinkVideoFrame *decklink_video_frame);
-    void update_frame_metadata(IDeckLinkMutableVideoFrame *displayFrame);
+    void completion_failed(IDeckLinkVideoFrame *frame, const char *message) noexcept;
+    void update_frame_metadata(IDeckLinkMutableVideoFrame *frame, const HDRMetadata &metadata);
     void copy_audio_samples_to_decklink_buffer(const bool preroll);
     void receive_samples_from_xstudio(int16_t *samples, unsigned long num_samps);
     long num_samples_in_buffer();
@@ -135,10 +135,9 @@ class DecklinkOutput {
         return result;
     }
 
-    void set_hdr_metadata(const HDRMetadata &o) {
-        hdr_metadata_mutex_.lock();
-        hdr_metadata_ = o;
-        hdr_metadata_mutex_.unlock();
+    void set_hdr_metadata(const HDRMetadata &metadata, const std::string &match) {
+        hdr_metadata_ = metadata;
+        hdr_display_match_ = match;
     }
 
   private:
@@ -147,7 +146,6 @@ class DecklinkOutput {
 
     GLenum glStatus;
     GLuint idFrameBuf, idColorBuf, idDepthBuf;
-    char *pFrameBuf = {nullptr};
 
     // DeckLink
     uint32_t frame_width_;
@@ -164,7 +162,17 @@ class DecklinkOutput {
 
     media_reader::ImageBufPtr current_frame_;
     std::mutex frames_mutex_;
-    bool running_ = {false};
+    // Each playback owns the three frame objects allocated during its preroll.
+    std::set<IDeckLinkVideoFrame *> playback_frames_;
+    std::mutex playback_mutex_;
+    bool running_ = false;
+    bool output_enabled_ = false;
+    void retire_playback();
+
+    // A frame that cannot be filled is logged and sent as it is.
+    void log_fill_error(const char *message);
+    std::string last_fill_error_;
+    int fill_error_count_ = 0;
 
     void query_display_modes();
 
@@ -193,7 +201,8 @@ class DecklinkOutput {
     PixelSwizzler pixel_swizzler_;
 
     HDRMetadata hdr_metadata_;
-    std::mutex hdr_metadata_mutex_;
+    std::string hdr_display_match_;
+    HDRMetadata current_frame_metadata_;
 };
 
 class AVOutputCallback : public IDeckLinkVideoOutputCallback,

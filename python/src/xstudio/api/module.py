@@ -4,7 +4,7 @@ from xstudio.core import disconnect_from_ui_atom
 from xstudio.core import attribute_role_data_atom, change_attribute_event_atom
 from xstudio.core import attribute_value_atom, register_hotkey_atom
 from xstudio.core import get_global_playhead_events_atom, join_broadcast_atom
-from xstudio.core import viewport_playhead_atom, hotkey_event_atom
+from xstudio.core import viewport_playhead_atom, hotkey_atom, hotkey_event_atom
 from xstudio.core import attribute_uuids_atom
 from xstudio.core import AttributeRole, get_event_group_atom
 from xstudio.core import event_atom, show_atom, module_add_menu_item_atom
@@ -230,6 +230,7 @@ class ModuleBase(ActorConnection, metaclass=ModuleMeta):
         self.menu_trigger_callbacks = {}
         self.menu_item_ids = []
         self.hotkey_callbacks = {}
+        self._hotkey_contexts = {}
         self._uuid = None
         self.message_handler_id = None
 
@@ -250,8 +251,19 @@ class ModuleBase(ActorConnection, metaclass=ModuleMeta):
             remote_event_group, self.message_handler
             )
 
+        for uuid in self._hotkey_contexts:
+            self._bind_named_hotkey(uuid)
+
+    def _bind_named_hotkey(self, uuid):
+        self.connection.request_receive(
+            self.remote, register_hotkey_atom(), uuid,
+            self.connection.link.callback_actor(), self.message_handler_id,
+            self._hotkey_contexts[uuid])
+
     def cleanup_message_handler(self):
         if self.message_handler_id is not None:
+            if self._hotkey_contexts:
+                self.connection.send(self.remote, register_hotkey_atom(), self.message_handler_id)
             self.connection.link.remove_message_callback(self.message_handler_id)
             self.message_handler_id = None
 
@@ -481,6 +493,9 @@ class ModuleBase(ActorConnection, metaclass=ModuleMeta):
             component)[0]
 
         self.hotkey_callbacks[str(hotkey_uuid)] = hotkey_callback
+        self._hotkey_contexts[hotkey_uuid] = context
+        if self.message_handler_id is not None:
+            self._bind_named_hotkey(hotkey_uuid)
         return hotkey_uuid
 
     def add_menu_item(
@@ -636,6 +651,16 @@ class ModuleBase(ActorConnection, metaclass=ModuleMeta):
         pass
 
     def message_handler(self, message_content):
+        if message_content and isinstance(message_content[0], type(hotkey_atom())):
+            _, uuid, context = message_content
+            callback = self.hotkey_callbacks.get(str(uuid))
+            if callback is None or self._hotkey_contexts.get(uuid) not in ("any", context):
+                return False
+            try:
+                callback(True, context)
+            finally:
+                callback(False, context)
+            return True
 
         try:
 

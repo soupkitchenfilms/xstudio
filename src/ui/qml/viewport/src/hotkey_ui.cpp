@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <iostream>
+#include <QMetaMethod>
+#include <QPointer>
 #include <caf/actor_registry.hpp>
 
 #include "xstudio/atoms.hpp"
@@ -369,6 +371,26 @@ void HotkeyUI::init(actor_system &system_) {
         return {
             [=](broadcast::broadcast_down_atom, const caf::actor_addr &) {},
 
+            [=](keypress_monitor::hotkey_atom,
+                const utility::Uuid &uuid,
+                const std::string &context,
+                const std::string &,
+                const std::string &instance) -> bool {
+                if (hotkey_uuid_ != QUuidFromUuid(uuid) || !isEnabled() ||
+                    hotkey_window_id(window()) != instance ||
+                    (!context_.isNull() && context_ != "any" &&
+                     StdFromQString(context_) != context) ||
+                    (!isSignalConnected(QMetaMethod::fromSignal(&HotkeyUI::activated)) &&
+                     !isSignalConnected(QMetaMethod::fromSignal(&HotkeyUI::released))))
+                    return false;
+                const auto area = QStringFromStd(context);
+                QPointer<HotkeyUI> owner(this);
+                emit activated(area);
+                if (owner)
+                    emit released(area);
+                return true;
+            },
+
             [=](keypress_monitor::hotkey_event_atom,
                 const utility::Uuid &uuid,
                 const bool hotkey_pressed,
@@ -405,6 +427,8 @@ void HotkeyUI::componentComplete() {
     QQuickItem::componentComplete();
 
     registerHotkey();
+
+    connect(this, &QQuickItem::windowChanged, this, &HotkeyUI::registerHotkey);
 
     // not sure if this is needed.
     QObject::connect(this, &HotkeyUI::sequenceChanged, this, &HotkeyUI::registerHotkey);
@@ -458,6 +482,10 @@ void HotkeyUI::registerHotkey() {
         autorepeat_,
         caf::actor_cast<caf::actor_addr>(as_actor()));
 
+    hk.set_watcher_context(
+        caf::actor_cast<caf::actor_addr>(as_actor()),
+        context_.isNull() ? "any" : StdFromQString(context_),
+        hotkey_window_id(window()));
     hotkey_uuid_ = QUuidFromUuid(hk.uuid());
 
     emit uuidChanged();
@@ -501,6 +529,18 @@ void HotkeyReferenceUI::init(caf::actor_system &system_) {
 
     set_message_handler([=](actor_companion * /*self_*/) -> message_handler {
         return {
+            [=](keypress_monitor::hotkey_atom,
+                const utility::Uuid &uuid,
+                const std::string &context,
+                const std::string &,
+                const std::string &instance) -> bool {
+                if (!exclusive_ || uuid != hotkey_.uuid() ||
+                    hotkey_window_id(hotkey_window(this)) != instance ||
+                    !isSignalConnected(QMetaMethod::fromSignal(&HotkeyReferenceUI::activated)))
+                    return false;
+                emit activated(QStringFromStd(context), true);
+                return true;
+            },
             [=](keypress_monitor::hotkey_event_atom, const std::vector<Hotkey> &hotkeys) {
                 // hotkeys have been updated
                 for (const auto &hk : hotkeys) {

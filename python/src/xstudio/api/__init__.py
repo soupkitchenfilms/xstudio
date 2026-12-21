@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
+from concurrent.futures import ThreadPoolExecutor
+
 from xstudio.core import get_studio_atom, get_global_image_cache_atom, get_global_audio_cache_atom, get_global_thumbnail_atom
 from xstudio.core import get_global_store_atom, get_plugin_manager_atom, get_scanner_atom, exit_atom, get_python_atom
 from xstudio.core import get_actor_from_registry_atom, log_atom, set_clipboard_atom
@@ -12,6 +14,9 @@ from xstudio.api.intrinsic import PluginManager
 from xstudio.api.intrinsic import Scanner
 from xstudio.api.auxiliary.helpers import Filesize
 from xstudio.api.auxiliary import ActorConnection
+
+_hotkey_executor = ThreadPoolExecutor(max_workers=1)
+
 
 class API(CommonAPI):
     """API connection.
@@ -111,16 +116,20 @@ class API(CommonAPI):
         )
 
     def trigger_hotkey(self, name):
-        """Fire a hotkey by its name, as if its keys were pressed and released (SKF 0023).
+        """Return whether the focused action accepted a press and release.
 
-        Args:
-            name(str): Hotkey name, as listed in the Hotkeys dialog (e.g. "Version Up").
-        Returns:
-            fired(bool): True when the hotkey exists and was fired."""
-        from xstudio.core import hotkey_atom
-        kb = self.connection.request_receive(self.connection.remote(), get_actor_from_registry_atom(), "KEYBOARDEVENTS")[0]
-        return self.connection.request_receive(kb, hotkey_atom(), name, True)[0]
+        Use trigger_hotkey_async from an xStudio GUI or message callback.
+        """
+        return self.connection.link.trigger_hotkey(
+            self.connection.remote(), name, self.connection.default_timeout_ms)
 
+    def trigger_hotkey_async(self, name):
+        """Return a Future for the same boolean result. Let the GUI event loop
+        run until the Future completes.
+        """
+        return _hotkey_executor.submit(
+            self.connection.link.trigger_hotkey, self.connection.remote(),
+            name, self.connection.default_timeout_ms)
 
     def log(self, level, messge):
         """Log msg at level

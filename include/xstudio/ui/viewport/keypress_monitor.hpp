@@ -30,6 +30,20 @@ class KeypressMonitor : public caf::event_based_actor {
         const std::string &context,
         const bool auto_repeat    = false,
         const std::string &window = std::string());
+    struct NamedOwner {
+        enum Kind { Direct, MenuLookup, MenuItem };
+        Hotkey::Priority priority;
+        utility::Uuid id;
+        caf::actor actor;
+        Kind kind = Direct;
+    };
+    void try_named_owner(
+        std::vector<NamedOwner> owners,
+        size_t focus_generation,
+        caf::typed_response_promise<bool> reply);
+    size_t focus_generation_ = 0;
+    std::string focus_context_, focus_window_, window_name_;
+
     void all_keys_up(const std::string &context);
     void apply_hotkey_overrides(const utility::Uuid &hotkey_id = utility::Uuid());
 
@@ -43,7 +57,5 @@ class KeypressMonitor : public caf::event_based_actor {
     caf::actor actor_grabbing_all_keyboard_input_;
     utility::JsonStore hotkey_overrides_;
     bool overrides_changed_ = false;
-    // SKF 0023: where the last real key event came from, for hotkeys fired by name.
-    std::string last_key_context_, last_key_window_;
 };
 } // namespace xstudio::ui::keypress_monitor

@@ -3,8 +3,16 @@
 
 #include "xstudio/utility/uuid.hpp"
 #include <set>
+#include <sstream>
+#include <thread>
 #include <caf/actor.hpp>
 namespace xstudio::ui {
+
+inline std::string studio_ui_thread_registry_key() {
+    std::ostringstream key;
+    key << "STUDIOUI_THREAD_" << std::this_thread::get_id();
+    return key.str();
+}
 
 enum KeyboardModifier {
     NoModifier          = 0x0,
@@ -63,6 +71,16 @@ class Hotkey {
     // the events.
     void exclusive_watcher(caf::actor_addr w, bool watch);
 
+    void set_watcher_context(
+        caf::actor_addr watcher, const std::string &context, const std::string &window) {
+        watcher_contexts_[watcher] = {context, window};
+    }
+
+    enum class Priority { Exclusive, Context, Window, Backend };
+    using NamedOwner = std::pair<Priority, caf::actor_addr>;
+    std::vector<NamedOwner>
+    named_owners(const std::string &context, const std::string &window) const;
+
     void update_state(
         const std::set<int> &current_keys,
         const std::string &context,
@@ -98,6 +116,7 @@ class Hotkey {
     bool auto_repeat_;
     std::vector<caf::actor_addr> watchers_;
     std::vector<caf::actor_addr> exclusive_watchers_;
+    std::map<caf::actor_addr, std::pair<std::string, std::string>> watcher_contexts_;
 
   public:
     // This is a straight clone of the Qt::Key enums but instead we provide string

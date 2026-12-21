@@ -319,7 +319,7 @@ void MediaMetadataHUD::register_hotkeys() {
         "Shows or hides the pop-out Media Metadata Panel");
 }
 
-void MediaMetadataHUD::hotkey_pressed(
+bool MediaMetadataHUD::hotkey_pressed(
     const utility::Uuid &hotkey_uuid,
     const std::string &context,
     const std::string & /*window*/) {
@@ -327,7 +327,10 @@ void MediaMetadataHUD::hotkey_pressed(
     // This shortcut should be active even when no grading panel is visible
     if (hotkey_uuid == show_viewer_hotkey_ && context.find("viewport") == 0) {
         show_metadata_viewer_for_viewport(context);
+    } else {
+        return false;
     }
+    return true;
 }
 
 void MediaMetadataHUD::attribute_changed(const utility::Uuid &attribute_uuid, const int role) {

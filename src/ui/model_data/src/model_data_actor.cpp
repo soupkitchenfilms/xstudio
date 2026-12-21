@@ -394,6 +394,52 @@ GlobalUIModelData::GlobalUIModelData(caf::actor_config &cfg) : caf::event_based_
             }
             models_to_be_fully_broadcasted_.clear();
         },
+        [=](keypress_monitor::hotkey_atom, const utility::Uuid &id) {
+            utility::UuidActorVector owners;
+            const auto key = to_string(id);
+            for (const auto &entry : models_) {
+                const auto &model = entry.second;
+                if (!model->hotkeys_.count(id))
+                    continue;
+                if (entry.first == "popout windows") {
+                    owners.emplace_back(id, caf::actor_cast<caf::actor>(this));
+                    continue;
+                }
+                const auto collect = [&](auto &visit, const utility::JsonTree &node) -> void {
+                    if (node.data().contains("hotkey_uuid") && node.data()["hotkey_uuid"] == key &&
+                        node.data().contains("uuid") && node.data()["uuid"].is_string()) {
+                        auto it = model->menu_watchers_.find(
+                            utility::Uuid(node.data()["uuid"].get<std::string>()));
+                        if (it != model->menu_watchers_.end()) {
+                            for (const auto &address : it->second)
+                                owners.emplace_back(id, address);
+                        }
+                    }
+                    for (const auto &child : node.base())
+                        visit(visit, child);
+                };
+                collect(collect, model->data_);
+            }
+            return owners;
+        },
+        [=](keypress_monitor::hotkey_atom,
+            const utility::Uuid &id,
+            const std::string &,
+            const std::string &,
+            const std::string &) {
+            auto model = models_.find("popout windows");
+            if (model == models_.end())
+                return false;
+            auto node = find_node_matching_string_field(
+                &(model->second->data_), "hotkey_uuid", to_string(id));
+            if (!node || !node->data().contains("window_is_visible") ||
+                !node->data()["window_is_visible"].is_boolean())
+                return false;
+            set_data(model->first, path_from_node(node),
+                     nlohmann::json(!node->data()["window_is_visible"].get<bool>()),
+                     "window_is_visible");
+            return true;
+        },
         [=](keypress_monitor::hotkey_event_atom, const std::vector<Hotkey> & /*hotkeys*/) {
             // ignored event from hotkey manager
         },

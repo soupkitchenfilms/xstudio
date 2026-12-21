@@ -817,7 +817,7 @@ void PlayheadBase::play_faster(const bool forwards) {
     }
 }
 
-void PlayheadBase::hotkey_pressed(
+bool PlayheadBase::hotkey_pressed(
     const utility::Uuid &hotkey_uuid, const std::string &context, const std::string &window) {
 
     // If the context starts with 'viewport' the hotkey was hit while a viewport
@@ -825,7 +825,7 @@ void PlayheadBase::hotkey_pressed(
     // ignore the hotkey
     if (context.find("viewport") == 0 &&
         active_viewports_.find(context) == active_viewports_.end()) {
-        return;
+        return false;
     }
 
     if (hotkey_uuid == play_hotkey_) {
@@ -841,7 +841,10 @@ void PlayheadBase::hotkey_pressed(
         loop_range_enabled_->set_value(!loop_range_enabled_->value());
     } else if (hotkey_uuid == toggle_zoom_to_loop_) {
         zoom_to_loop_->set_value(!zoom_to_loop_->value());
+    } else {
+        return false;
     }
+    return true;
 }
 
 void PlayheadBase::reset() {

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <set>
+#include <QMetaMethod>
 #include <nlohmann/json.hpp>
 #include <caf/actor_registry.hpp>
 
@@ -931,6 +932,18 @@ void MenuModelItem::init(caf::actor_system &system) {
     set_message_handler([=](caf::actor_companion * /*self*/) -> caf::message_handler {
         return {
 
+            [=](ui::keypress_monitor::hotkey_atom,
+                const utility::Uuid &uuid,
+                const std::string &,
+                const std::string &,
+                const std::string &instance) -> bool {
+                if (hotkey_uuid_ != QUuidFromUuid(uuid) || !enabled_ ||
+                    hotkey_window_id(hotkey_window(this)) != instance ||
+                    !isSignalConnected(QMetaMethod::fromSignal(&MenuModelItem::hotkeyActivated)))
+                    return false;
+                emit hotkeyActivated();
+                return true;
+            },
             [=](utility::event_atom,
                 xstudio::ui::model_data::menu_node_activated_atom,
                 const std::string path,

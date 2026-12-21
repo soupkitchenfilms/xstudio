@@ -1024,7 +1024,8 @@ Rectangle {
         return item_index.model.index(item_index.row - 1, 0, item_index.parent)
     }
 
-    Keys.forwardTo: hotkey_area
+    readonly property Item hotkeyTarget: hotkey_area
+    Keys.forwardTo: hotkeyTarget
 
     XsHotkey {
         context: hotkey_area_id
@@ -1423,6 +1424,8 @@ Rectangle {
 
     XsHotkey {
         id: add_marker_hotkey
+        enabled: theTimeline.have_timeline && isPlayheadActive
+        onActivated: if (enabled) timelineMenu.promptForMarker()
         context: "any"
         sequence: "Ctrl+M"
         name: "Add Marker"

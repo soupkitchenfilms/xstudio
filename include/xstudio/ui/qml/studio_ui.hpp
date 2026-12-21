@@ -87,7 +87,8 @@ class STUDIO_QML_EXPORT StudioUI : public QMLActor {
     void showMessageBox(
         QString messageTile, QString messageBody, bool closeButton, int timeoutSeconds);
 
-  public slots:
+  private slots:
+    void publishHotkeyFocus();
 
   private:
     void init(caf::actor_system &system) override;
@@ -99,5 +100,6 @@ class STUDIO_QML_EXPORT StudioUI : public QMLActor {
     std::vector<xstudio::ui::qt::OffscreenViewport *> offscreen_viewports_;
     std::map<utility::Uuid, caf::actor> video_output_plugins_;
     QString session_actor_addr_;
+    std::vector<QMetaObject::Connection> focus_connections_;
 };
 } // namespace xstudio::ui::qml

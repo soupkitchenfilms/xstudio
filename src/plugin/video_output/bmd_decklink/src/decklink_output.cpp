@@ -3,7 +3,9 @@
 #include "decklink_plugin.hpp"
 #include "xstudio/utility/logging.hpp"
 #include "xstudio/utility/chrono.hpp"
+#include "xstudio/utility/string_helpers.hpp"
 #include "xstudio/enums.hpp"
+#include <QScopeGuard>
 #include <iostream>
 #include <half.h>
 #include <thread>
@@ -94,17 +96,7 @@ void DecklinkOutput::check_decklink_installation() {
         throw std::runtime_error("drivers not found.");
     }
 
-    // If no device found, that will be caught later.
-    /*IDeckLink*	deckLink = nullptr;
-    if (pDLIterator->Next(&deckLink) != S_OK)
-    {
-        if (deckLink != nullptr)
-        {
-            deckLink->Release();
-        } else {
-            throw std::runtime_error("no DeckLink devices found.");
-        }
-    }*/
+    pDLIterator->Release();
 #endif
 }
 
@@ -120,6 +112,7 @@ DecklinkOutput::~DecklinkOutput() {
 
         spdlog::info("Stopping Decklink output loop.");
 
+        retire_playback();
         decklink_output_interface_->StopScheduledPlayback(0, nullptr, 0);
         decklink_output_interface_->DisableVideoOutput();
         decklink_output_interface_->DisableAudioOutput();
@@ -167,14 +160,31 @@ void DecklinkOutput::set_preroll() {
                     &decklink_video_frame) != S_OK)
                 throw std::runtime_error("Failed on CreateVideoFrame");
 
-            update_frame_metadata(decklink_video_frame);
+            auto metadata = hdr_metadata_;
+            if (metadata.EOTF < 0)
+                metadata.EOTF = 0;
+            try {
+                update_frame_metadata(decklink_video_frame, metadata);
+            } catch (const std::exception &e) {
+                spdlog::warn("Decklink: preroll frame sent without metadata: {}", e.what());
+            }
+            {
+                std::lock_guard lock(playback_mutex_);
+                playback_frames_.insert(decklink_video_frame);
+            }
 
-            if (decklink_output_interface_->ScheduleVideoFrame(
-                    decklink_video_frame,
-                    (uiTotalFrames * frame_duration_),
-                    frame_duration_,
-                    frame_timescale_) != S_OK)
-                throw std::runtime_error("Failed on ScheduleVideoFrame");
+            constexpr int max_attempts = 5;
+            for (int attempt = 1; ; ++attempt) {
+                if (decklink_output_interface_->ScheduleVideoFrame(
+                        decklink_video_frame,
+                        uiTotalFrames * frame_duration_,
+                        frame_duration_,
+                        frame_timescale_) == S_OK)
+                    break;
+                if (attempt == max_attempts)
+                    throw std::runtime_error("Failed to schedule preroll frame");
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
 
             /* The local reference to the IDeckLinkVideoFrame is released here, as the ownership
              * has now been passed to the DeckLinkAPI via ScheduleVideoFrame.
@@ -189,13 +199,13 @@ void DecklinkOutput::set_preroll() {
 
             uiTotalFrames++;
         }
-    } catch (std::exception &e) {
+    } catch (...) {
 
         if (decklink_video_frame) {
             decklink_video_frame->Release();
             decklink_video_frame = nullptr;
         }
-        report_error(e.what());
+        throw;
     }
 }
 
@@ -340,6 +350,7 @@ bool DecklinkOutput::init_decklink() {
     }
 
 
+    decklink_iterator->Release();
     return bSuccess;
 }
 
@@ -355,6 +366,8 @@ void DecklinkOutput::query_display_modes() {
             S_OK) {
 
             while (display_mode_iterator->Next(&display_mode) == S_OK) {
+                const auto release_mode =
+                    qScopeGuard([display_mode] { display_mode->Release(); });
 
                 DECKLINK_STR modeName = nullptr;
                 display_mode->GetName(&modeName);
@@ -387,11 +400,6 @@ void DecklinkOutput::query_display_modes() {
     } catch (std::exception &e) {
 
         report_error(e.what());
-    }
-
-    if (display_mode) {
-        display_mode->Release();
-        display_mode = nullptr;
     }
 
     if (display_mode_iterator) {
@@ -427,20 +435,22 @@ void DecklinkOutput::set_display_mode(
 bool DecklinkOutput::start_sdi_output() {
 
     bool bSuccess = false;
+    bool video_enabled = false;
+    bool audio_enabled = false;
 
     IDeckLinkDisplayModeIterator *display_mode_iterator = nullptr;
     IDeckLinkDisplayMode *display_mode                  = nullptr;
 
     try {
 
-        bool mode_matched = false;
         // Get first avaliable video mode for Output
         if (decklink_output_interface_->GetDisplayModeIterator(&display_mode_iterator) ==
             S_OK) {
             while (display_mode_iterator->Next(&display_mode) == S_OK) {
+                const auto release_mode =
+                    qScopeGuard([display_mode] { display_mode->Release(); });
                 if (display_mode->GetDisplayMode() == current_display_mode_) {
 
-                    mode_matched = true;
                     {
                         // get the name of the display mode, for display only
                         DECKLINK_STR modeName = nullptr;
@@ -465,11 +475,13 @@ bool DecklinkOutput::start_sdi_output() {
                         S_OK) {
                         throw std::runtime_error("EnableVideoOutput call failed.");
                     }
+                    video_enabled = true;
+                    break;
                 }
             }
         }
 
-        if (!mode_matched) {
+        if (!video_enabled) {
             throw std::runtime_error("Failed to find display mode.");
         }
 
@@ -483,7 +495,7 @@ bool DecklinkOutput::start_sdi_output() {
                 bmdAudioOutputStreamTimestamped) != S_OK) {
             throw std::runtime_error("Failed to enable audio output.");
         }
-
+        audio_enabled = true;
 
         set_preroll();
 
@@ -493,19 +505,19 @@ bool DecklinkOutput::start_sdi_output() {
             throw std::runtime_error("Failed to pre-roll audio output.");
         }
 
-        decklink_output_interface_->StartScheduledPlayback(0, 100, 1.0);
+        if (decklink_output_interface_->StartScheduledPlayback(0, 100, 1.0) != S_OK)
+            throw std::runtime_error("Failed to start scheduled playback.");
 
         bSuccess = true;
 
     } catch (std::exception &e) {
-
-
+        retire_playback();
+        decklink_xstudio_plugin_->stop();
+        if (video_enabled)
+            decklink_output_interface_->DisableVideoOutput();
+        if (audio_enabled)
+            decklink_output_interface_->DisableAudioOutput();
         report_error(e.what());
-    }
-
-    if (display_mode) {
-        display_mode->Release();
-        display_mode = nullptr;
     }
 
     if (display_mode_iterator) {
@@ -516,9 +528,19 @@ bool DecklinkOutput::start_sdi_output() {
     return bSuccess;
 }
 
+void DecklinkOutput::retire_playback() {
+    {
+        std::lock_guard lock(playback_mutex_);
+        playback_frames_.clear();
+        running_ = false;
+    }
+    // Drain a completion before calling driver functions that can wait for it.
+    std::lock_guard drain(mutex_);
+}
+
 bool DecklinkOutput::stop_sdi_output(const std::string &error_message) {
 
-    running_ = false;
+    retire_playback();
     decklink_xstudio_plugin_->stop();
 
     if (!error_message.empty()) {
@@ -533,32 +555,69 @@ bool DecklinkOutput::stop_sdi_output(const std::string &error_message) {
     decklink_output_interface_->DisableVideoOutput();
     decklink_output_interface_->DisableAudioOutput();
 
-    mutex_.lock();
-
-    free(pFrameBuf);
-    pFrameBuf = nullptr;
-
-    mutex_.unlock();
-
     spdlog::info("Stopping Decklink output loop done. {}", error_message);
 
     return true;
 }
 
 void DecklinkOutput::StartStop() {
-    if (!running_)
-        start_sdi_output();
-    else
+    if (output_enabled_) {
+        bool failed;
+        {
+            std::lock_guard lock(playback_mutex_);
+            failed = playback_frames_.empty();
+        }
         stop_sdi_output();
+        output_enabled_ = false;
+        if (!failed)
+            return;
+    }
+    output_enabled_ = start_sdi_output();
 }
 
 void DecklinkOutput::incoming_frame(const media_reader::ImageBufPtr &incoming) {
 
     // this is called from xstudio managed thread, which is independent of
     // the decklink output thread control
-    frames_mutex_.lock();
+    if (!incoming)
+        return;
+    const auto &params = incoming->params();
+    const auto format = params.find("pixel_format");
+    if (format == params.end() || !format->is_number_integer() ||
+        *format != int(ui::viewport::RGBA_16))
+        return;
+
+    const auto dims = incoming->image_size_in_pixels();
+    if (dims.x <= 0 || dims.y <= 0 || !incoming->buffer() ||
+        static_cast<size_t>(dims.x) * dims.y > incoming->size() / 8)
+        return;
+
+    auto metadata = hdr_metadata_;
+    if (metadata.EOTF < 0) {
+        const auto displays = params.find("output_displays");
+        metadata.EOTF = 0;
+        if (displays != params.end() && displays->is_array()) {
+            bool first = true;
+            for (const auto &display : *displays) {
+                if (!display.is_string())
+                    return;
+                const auto name = utility::to_lower(display.get<std::string>());
+                const bool pq = !hdr_display_match_.empty() &&
+                                name.find(hdr_display_match_) != std::string::npos;
+                const int eotf = pq ? 2 : 0;
+                // One SDI signal cannot describe two different transfer functions.
+                if (!first && eotf != metadata.EOTF)
+                    return;
+                first = false;
+                metadata.EOTF = eotf;
+            }
+        }
+    }
+    std::lock_guard lock(frames_mutex_);
+    if (current_frame_.get() == incoming.get())
+        return;
     current_frame_ = incoming;
-    frames_mutex_.unlock();
+    current_frame_metadata_ = metadata;
 }
 
 namespace {
@@ -614,6 +673,13 @@ void DecklinkOutput::report_error(const std::string &status_message) {
 
 void DecklinkOutput::fill_decklink_video_frame(IDeckLinkVideoFrame *decklink_video_frame) {
 
+    std::lock_guard completion(mutex_);
+    {
+        std::lock_guard lock(playback_mutex_);
+        if (!playback_frames_.count(decklink_video_frame))
+            return;
+    }
+
     // this function (fill_decklink_video_frame) is called by the Decklink API at a steady beat
     // matching the refresh rate of the SDI output. We can therefore use it to tell our
     // offscreen viewport to render a new frame ready for the subsequent call to this function.
@@ -640,146 +706,135 @@ void DecklinkOutput::fill_decklink_video_frame(IDeckLinkVideoFrame *decklink_vid
     // auto tp1       = utility::clock::now();
     // tp             = tp1;
 
-    mutex_.lock();
-
-    // SDK v15.3: GetBytes() moved from IDeckLinkVideoFrame to IDeckLinkVideoBuffer
-    IDeckLinkVideoBuffer *video_buffer = nullptr;
-    decklink_video_frame->QueryInterface(IID_IDeckLinkVideoBuffer, (void **)&video_buffer);
-
-    frames_mutex_.lock();
-    media_reader::ImageBufPtr the_frame = current_frame_;
-    frames_mutex_.unlock();
-
-    if (the_frame) {
-
-        // auto tp = utility::clock::now();
-
-        if (the_frame->size() >=
-            static_cast<size_t>(decklink_video_frame->GetRowBytes() * frame_height_)) {
-
-            int xstudio_buf_pixel_format = the_frame->params().value("pixel_format", 0);
-
-            if (xstudio_buf_pixel_format == ui::viewport::RGBA_16 && video_buffer) {
-
-                // On macOS, DMA buffers may need StartAccess to map into CPU memory
-                HRESULT sa_hr = video_buffer->StartAccess(bmdBufferAccessReadAndWrite);
-                try {
-
-                    void *pFrame  = nullptr;
-                    HRESULT gb_hr = video_buffer->GetBytes((void **)&pFrame);
-                    int num_pix =
-                        decklink_video_frame->GetWidth() * decklink_video_frame->GetHeight();
-                    void *src_buf = the_frame->buffer();
-
-                    // Validate pointers and ensure source buffer is large enough
-                    // for num_pix RGBA_16 pixels (8 bytes each)
-                    if (!pFrame || !src_buf) {
-                        throw std::runtime_error(
-                            fmt::format(
-                                "Decklink: null buffer in fill_decklink_video_frame "
-                                "(pFrame={}, src_buf={}, num_pix={}, StartAccess=0x{:x}, "
-                                "GetBytes=0x{:x})",
-                                pFrame,
-                                src_buf,
-                                num_pix,
-                                (unsigned long)sa_hr,
-                                (unsigned long)gb_hr));
-                    } else if (the_frame->size() < (size_t)num_pix * 8) {
-                        throw std::runtime_error(
-                            fmt::format(
-                                "Decklink: source buffer too small "
-                                "(size={}, need={}, frame={}x{}, src_format=RGBA_16)",
-                                the_frame->size(),
-                                (size_t)num_pix * 8,
-                                decklink_video_frame->GetWidth(),
-                                decklink_video_frame->GetHeight()));
-                    } else if (decklink_video_frame->GetPixelFormat() == bmdFormat10BitRGB) {
-
-                        // TimeLogger l("RGBA16_to_10bitRGB");
-                        pixel_swizzler_.copy_frame_buffer_10bit<RGBA16_to_10bitRGB>(
-                            pFrame, src_buf, num_pix);
-
-                    } else if (decklink_video_frame->GetPixelFormat() == bmdFormat10BitRGBXLE) {
-
-                        // TimeLogger l("RGBA16_to_10bitRGBXLE");
-                        pixel_swizzler_.copy_frame_buffer_10bit<RGBA16_to_10bitRGBXLE>(
-                            pFrame, src_buf, num_pix);
-
-                    } else if (decklink_video_frame->GetPixelFormat() == bmdFormat10BitRGBX) {
-
-                        // TimeLogger l("RGBA16_to_10bitRGBX");
-                        pixel_swizzler_.copy_frame_buffer_10bit<RGBA16_to_10bitRGBX>(
-                            pFrame, src_buf, num_pix);
-
-                    } else if (decklink_video_frame->GetPixelFormat() == bmdFormat12BitRGB) {
-
-                        // TimeLogger l("RGBA16_to_12bitRGB");
-                        pixel_swizzler_.copy_frame_buffer_12bit<RGBA16_to_12bitRGB>(
-                            pFrame, src_buf, num_pix);
-
-                    } else if (decklink_video_frame->GetPixelFormat() == bmdFormat12BitRGBLE) {
-
-                        // TimeLogger l("RGBA16_to_12bitRGBLE");
-                        pixel_swizzler_.copy_frame_buffer_12bit<RGBA16_to_12bitRGBLE>(
-                            pFrame, src_buf, num_pix);
-
-                    } else {
-
-                        // here we do our own conversion from 16 bit RGBA to 12 bit RGB
-                        // TimeLogger l("RGBA16_to_12bitRGBLE");
-                        make_intermediate_frame();
-
-                        IDeckLinkVideoBuffer *intermediate_video_buffer = nullptr;
-                        auto r = intermediate_frame_->QueryInterface(
-                            IID_IDeckLinkVideoBuffer, (void **)&intermediate_video_buffer);
-                        if (r != S_OK || !intermediate_video_buffer) {
-                            throw std::runtime_error("Failed to get conversion video buffer");
-                        }
-
-                        r = intermediate_video_buffer->StartAccess(bmdBufferAccessWrite);
-                        if (r != S_OK) {
-                            throw std::runtime_error(
-                                "Could not access the video frame byte buffer");
-                        }
-
-                        void *pFrame2 = nullptr;
-
-                        r = intermediate_video_buffer->GetBytes((void **)&pFrame2);
-                        if (r != S_OK || !pFrame2) {
-                            throw std::runtime_error(
-                                "Conversion video buffer has no bytes pointer");
-                        }
-                        pixel_swizzler_.copy_frame_buffer_12bit<RGBA16_to_12bitRGBLE>(
-                            pFrame2, src_buf, num_pix);
-
-                        intermediate_video_buffer->EndAccess(bmdBufferAccessWrite);
-
-                        // Now we use Decklink's conversion to convert from our intermediate 12
-                        // bit RGB frame to the desired output format (e.g. 10 bit YUV)
-                        r = frame_converter_->ConvertFrame(
-                            intermediate_frame_, decklink_video_frame);
-                        if (r != S_OK) {
-                            throw std::runtime_error("Failed to convert frame");
-                        }
-                    }
-
-                } catch (std::exception &e) {
-
-                    // reduce log spamming if we're getting errors on every frame
-                    static int error_count = 0;
-                    static std::string last_error;
-                    if (last_error != e.what() || (++error_count) == 120) {
-                        spdlog::error("{} {}", __PRETTY_FUNCTION__, e.what());
-                        last_error  = e.what();
-                        error_count = 0;
-                    }
-                }
-                video_buffer->EndAccess(bmdBufferAccessReadAndWrite);
-            }
-        }
+    media_reader::ImageBufPtr the_frame;
+    HDRMetadata metadata;
+    {
+        std::lock_guard lock(frames_mutex_);
+        the_frame = current_frame_;
+        metadata = current_frame_metadata_;
     }
 
-    try {
+    if (the_frame && the_frame->image_size_in_pixels().x == decklink_video_frame->GetWidth() &&
+        the_frame->image_size_in_pixels().y == decklink_video_frame->GetHeight()) try {
+        IDeckLinkVideoBuffer *video_buffer = nullptr;
+        if (decklink_video_frame->QueryInterface(
+                IID_IDeckLinkVideoBuffer, (void **)&video_buffer) != S_OK || !video_buffer)
+            throw std::runtime_error("Failed to get video buffer");
+        const auto release_buffer = qScopeGuard([video_buffer] { video_buffer->Release(); });
+
+        {
+            HRESULT sa_hr = video_buffer->StartAccess(bmdBufferAccessReadAndWrite);
+            if (sa_hr != S_OK)
+                throw std::runtime_error("Failed to access video buffer");
+            const auto end_access = qScopeGuard([video_buffer] {
+                video_buffer->EndAccess(bmdBufferAccessReadAndWrite);
+            });
+
+            void *pFrame  = nullptr;
+            HRESULT gb_hr = video_buffer->GetBytes((void **)&pFrame);
+            int num_pix =
+                decklink_video_frame->GetWidth() * decklink_video_frame->GetHeight();
+            void *src_buf = the_frame->buffer();
+
+            // Validate pointers and ensure source buffer is large enough
+            // for num_pix RGBA_16 pixels (8 bytes each)
+            if (gb_hr != S_OK || !pFrame || !src_buf) {
+                throw std::runtime_error(
+                    fmt::format(
+                        "Decklink: null buffer in fill_decklink_video_frame "
+                        "(pFrame={}, src_buf={}, num_pix={}, StartAccess=0x{:x}, "
+                        "GetBytes=0x{:x})",
+                        pFrame,
+                        src_buf,
+                        num_pix,
+                        (unsigned long)sa_hr,
+                        (unsigned long)gb_hr));
+            } else if (the_frame->size() < (size_t)num_pix * 8) {
+                throw std::runtime_error(
+                    fmt::format(
+                        "Decklink: source buffer too small "
+                        "(size={}, need={}, frame={}x{}, src_format=RGBA_16)",
+                        the_frame->size(),
+                        (size_t)num_pix * 8,
+                        decklink_video_frame->GetWidth(),
+                        decklink_video_frame->GetHeight()));
+            } else if (decklink_video_frame->GetPixelFormat() == bmdFormat10BitRGB) {
+
+                // TimeLogger l("RGBA16_to_10bitRGB");
+                pixel_swizzler_.copy_frame_buffer_10bit<RGBA16_to_10bitRGB>(
+                    pFrame, src_buf, num_pix);
+
+            } else if (decklink_video_frame->GetPixelFormat() == bmdFormat10BitRGBXLE) {
+
+                // TimeLogger l("RGBA16_to_10bitRGBXLE");
+                pixel_swizzler_.copy_frame_buffer_10bit<RGBA16_to_10bitRGBXLE>(
+                    pFrame, src_buf, num_pix);
+
+            } else if (decklink_video_frame->GetPixelFormat() == bmdFormat10BitRGBX) {
+
+                // TimeLogger l("RGBA16_to_10bitRGBX");
+                pixel_swizzler_.copy_frame_buffer_10bit<RGBA16_to_10bitRGBX>(
+                    pFrame, src_buf, num_pix);
+
+            } else if (decklink_video_frame->GetPixelFormat() == bmdFormat12BitRGB) {
+
+                // TimeLogger l("RGBA16_to_12bitRGB");
+                pixel_swizzler_.copy_frame_buffer_12bit<RGBA16_to_12bitRGB>(
+                    pFrame, src_buf, num_pix);
+
+            } else if (decklink_video_frame->GetPixelFormat() == bmdFormat12BitRGBLE) {
+
+                // TimeLogger l("RGBA16_to_12bitRGBLE");
+                pixel_swizzler_.copy_frame_buffer_12bit<RGBA16_to_12bitRGBLE>(
+                    pFrame, src_buf, num_pix);
+
+            } else {
+
+                // here we do our own conversion from 16 bit RGBA to 12 bit RGB
+                // TimeLogger l("RGBA16_to_12bitRGBLE");
+                make_intermediate_frame();
+
+                IDeckLinkVideoBuffer *intermediate_video_buffer = nullptr;
+                auto r = intermediate_frame_->QueryInterface(
+                    IID_IDeckLinkVideoBuffer, (void **)&intermediate_video_buffer);
+                if (r != S_OK || !intermediate_video_buffer) {
+                    throw std::runtime_error("Failed to get conversion video buffer");
+                }
+
+                const auto release_buffer = qScopeGuard(
+                    [intermediate_video_buffer] { intermediate_video_buffer->Release(); });
+
+                r = intermediate_video_buffer->StartAccess(bmdBufferAccessWrite);
+                if (r != S_OK) {
+                    throw std::runtime_error(
+                        "Could not access the video frame byte buffer");
+                }
+
+                {
+                    const auto end_access = qScopeGuard([intermediate_video_buffer] {
+                        intermediate_video_buffer->EndAccess(bmdBufferAccessWrite);
+                    });
+                    void *pFrame2 = nullptr;
+
+                    r = intermediate_video_buffer->GetBytes((void **)&pFrame2);
+                    if (r != S_OK || !pFrame2) {
+                        throw std::runtime_error(
+                            "Conversion video buffer has no bytes pointer");
+                    }
+                    pixel_swizzler_.copy_frame_buffer_12bit<RGBA16_to_12bitRGBLE>(
+                        pFrame2, src_buf, num_pix);
+                }
+
+                // Now we use Decklink's conversion to convert from our intermediate 12
+                // bit RGB frame to the desired output format (e.g. 10 bit YUV)
+                r = frame_converter_->ConvertFrame(
+                    intermediate_frame_, decklink_video_frame);
+                if (r != S_OK) {
+                    throw std::runtime_error("Failed to convert frame");
+                }
+            }
+
+        }
 
         IDeckLinkMutableVideoFrame *mutable_video_buffer = nullptr;
         auto r                                           = decklink_video_frame->QueryInterface(
@@ -787,21 +842,13 @@ void DecklinkOutput::fill_decklink_video_frame(IDeckLinkVideoFrame *decklink_vid
         if (r != S_OK || !mutable_video_buffer) {
             throw std::runtime_error("Failed to get mutable video buffer");
         }
-        update_frame_metadata(mutable_video_buffer);
-
-    } catch (std::exception &e) {
-        // reduce log spamming if we're getting errors on every frame
-        static int error_count = 0;
-        static std::string last_error;
-        if (last_error != e.what() || (++error_count) == 120) {
-            spdlog::error("{} {}", __PRETTY_FUNCTION__, e.what());
-            last_error  = e.what();
-            error_count = 0;
-        }
+        const auto release_frame =
+            qScopeGuard([mutable_video_buffer] { mutable_video_buffer->Release(); });
+        update_frame_metadata(mutable_video_buffer, metadata);
+    } catch (const std::exception &e) {
+        // Drop this frame's content, not the output: schedule the frame anyway.
+        log_fill_error(e.what());
     }
-
-    if (video_buffer)
-        video_buffer->Release();
 
     // The driver pins every frame for DMA as it is scheduled, which needs a small
     // contiguous kernel allocation. When memory is fragmented (heavy caching while
@@ -817,6 +864,11 @@ void DecklinkOutput::fill_decklink_video_frame(IDeckLinkVideoFrame *decklink_vid
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
             uiTotalFrames++;
         }
+        {
+            std::lock_guard lock(playback_mutex_);
+            if (!playback_frames_.count(decklink_video_frame))
+                return;
+        }
         attempts++;
         scheduled = decklink_output_interface_->ScheduleVideoFrame(
                         decklink_video_frame,
@@ -825,14 +877,12 @@ void DecklinkOutput::fill_decklink_video_frame(IDeckLinkVideoFrame *decklink_vid
                         frame_timescale_) == S_OK;
     }
 
-    if (!scheduled) {
-        mutex_.unlock();
-        running_ = false;
-        decklink_xstudio_plugin_->stop();
-        report_error(
-            fmt::format("Failed to schedule video frame ({} attempts).", schedule_attempts));
+    std::lock_guard state(playback_mutex_);
+    if (!playback_frames_.count(decklink_video_frame))
         return;
-    }
+    if (!scheduled)
+        throw std::runtime_error(
+            fmt::format("Failed to schedule video frame ({} attempts).", schedule_attempts));
 
     if (attempts > 1)
         spdlog::warn(
@@ -846,62 +896,91 @@ void DecklinkOutput::fill_decklink_video_frame(IDeckLinkVideoFrame *decklink_vid
         decklink_xstudio_plugin_->start(frameWidth(), frameHeight());
     }
     uiTotalFrames++;
-    mutex_.unlock();
 }
 
-void DecklinkOutput::update_frame_metadata(IDeckLinkMutableVideoFrame *mutableFrame) {
+void DecklinkOutput::log_fill_error(const char *message) {
+    if (last_fill_error_ != message || ++fill_error_count_ == 120) {
+        spdlog::warn("Decklink: frame not filled: {}", message);
+        last_fill_error_  = message;
+        fill_error_count_ = 0;
+    }
+}
 
-    if (hdr_metadata_.EOTF == 0) {
+void DecklinkOutput::completion_failed(IDeckLinkVideoFrame *frame, const char *message) noexcept {
+    std::lock_guard lock(playback_mutex_);
+    if (playback_frames_.count(frame)) {
+        playback_frames_.clear();
+        running_ = false;
+        try {
+            decklink_xstudio_plugin_->stop();
+            report_error(message);
+        } catch (...) {
+            // The driver still receives E_FAIL if status delivery fails.
+        }
+    }
+}
+
+void DecklinkOutput::update_frame_metadata(
+    IDeckLinkMutableVideoFrame *mutableFrame, const HDRMetadata &metadata) {
+
+    if (metadata.EOTF == 0) {
         // SDR Mode - we don't need to set any metadata, but we do need to make sure to clear
         // the HDR flag if it was set by a previous HDR frame
-        mutableFrame->SetFlags(mutableFrame->GetFlags() & ~bmdFrameContainsHDRMetadata);
+        if (mutableFrame->SetFlags(mutableFrame->GetFlags() & ~bmdFrameContainsHDRMetadata) !=
+            S_OK)
+            throw std::runtime_error("Failed to clear HDR metadata flag");
         return;
     }
 
-    mutableFrame->SetFlags(mutableFrame->GetFlags() | bmdFrameContainsHDRMetadata);
-
     IDeckLinkVideoFrameMutableMetadataExtensions *frameMeta = nullptr;
     if (mutableFrame->QueryInterface(
-            IID_IDeckLinkVideoFrameMutableMetadataExtensions, (void **)&frameMeta) != S_OK) {
-        // This can fail if the drivers are old and don't support HDR metadata, in which case we
-        // just won't send any metadata
+            IID_IDeckLinkVideoFrameMutableMetadataExtensions, (void **)&frameMeta) != S_OK ||
+        !frameMeta) {
         throw std::runtime_error(
             "Failed to get mutable metadata extensions for HDR metadata update.");
     }
+    const auto release = qScopeGuard([frameMeta] { frameMeta->Release(); });
+    const auto set_int = [frameMeta](BMDDeckLinkFrameMetadataID id, int64_t value) {
+        if (frameMeta->SetInt(id, value) != S_OK)
+            throw std::runtime_error("Failed to set integer HDR metadata");
+    };
+    const auto set_float = [frameMeta](BMDDeckLinkFrameMetadataID id, double value) {
+        if (frameMeta->SetFloat(id, value) != S_OK)
+            throw std::runtime_error("Failed to set floating point HDR metadata");
+    };
 
-    frameMeta->AddRef();
-    frameMeta->SetInt(bmdDeckLinkFrameMetadataColorspace, hdr_metadata_.colourspace_);
-    frameMeta->SetInt(
-        bmdDeckLinkFrameMetadataHDRElectroOpticalTransferFunc, hdr_metadata_.EOTF);
-    frameMeta->SetFloat(
-        bmdDeckLinkFrameMetadataHDRDisplayPrimariesRedX, hdr_metadata_.referencePrimaries[0]);
-    frameMeta->SetFloat(
-        bmdDeckLinkFrameMetadataHDRDisplayPrimariesRedY, hdr_metadata_.referencePrimaries[1]);
-    frameMeta->SetFloat(
-        bmdDeckLinkFrameMetadataHDRDisplayPrimariesGreenX, hdr_metadata_.referencePrimaries[2]);
-    frameMeta->SetFloat(
-        bmdDeckLinkFrameMetadataHDRDisplayPrimariesGreenY, hdr_metadata_.referencePrimaries[3]);
-    frameMeta->SetFloat(
-        bmdDeckLinkFrameMetadataHDRDisplayPrimariesBlueX, hdr_metadata_.referencePrimaries[4]);
-    frameMeta->SetFloat(
-        bmdDeckLinkFrameMetadataHDRDisplayPrimariesBlueY, hdr_metadata_.referencePrimaries[5]);
-    frameMeta->SetFloat(
-        bmdDeckLinkFrameMetadataHDRWhitePointX, hdr_metadata_.referencePrimaries[6]);
-    frameMeta->SetFloat(
-        bmdDeckLinkFrameMetadataHDRWhitePointY, hdr_metadata_.referencePrimaries[7]);
-    frameMeta->SetFloat(
+    set_int(bmdDeckLinkFrameMetadataColorspace, metadata.colourspace_);
+    set_int(bmdDeckLinkFrameMetadataHDRElectroOpticalTransferFunc, metadata.EOTF);
+    set_float(
+        bmdDeckLinkFrameMetadataHDRDisplayPrimariesRedX, metadata.referencePrimaries[0]);
+    set_float(
+        bmdDeckLinkFrameMetadataHDRDisplayPrimariesRedY, metadata.referencePrimaries[1]);
+    set_float(
+        bmdDeckLinkFrameMetadataHDRDisplayPrimariesGreenX, metadata.referencePrimaries[2]);
+    set_float(
+        bmdDeckLinkFrameMetadataHDRDisplayPrimariesGreenY, metadata.referencePrimaries[3]);
+    set_float(
+        bmdDeckLinkFrameMetadataHDRDisplayPrimariesBlueX, metadata.referencePrimaries[4]);
+    set_float(
+        bmdDeckLinkFrameMetadataHDRDisplayPrimariesBlueY, metadata.referencePrimaries[5]);
+    set_float(
+        bmdDeckLinkFrameMetadataHDRWhitePointX, metadata.referencePrimaries[6]);
+    set_float(
+        bmdDeckLinkFrameMetadataHDRWhitePointY, metadata.referencePrimaries[7]);
+    set_float(
         bmdDeckLinkFrameMetadataHDRMaxDisplayMasteringLuminance,
-        hdr_metadata_.luminanceSettings[0]);
-    frameMeta->SetFloat(
+        metadata.max_mastering_luminance);
+    set_float(
         bmdDeckLinkFrameMetadataHDRMinDisplayMasteringLuminance,
-        hdr_metadata_.luminanceSettings[1]);
-    frameMeta->SetFloat(
+        metadata.min_mastering_luminance);
+    set_float(
         bmdDeckLinkFrameMetadataHDRMaximumContentLightLevel,
-        hdr_metadata_.luminanceSettings[2]);
-    frameMeta->SetFloat(
+        metadata.max_content_light_level);
+    set_float(
         bmdDeckLinkFrameMetadataHDRMaximumFrameAverageLightLevel,
-        hdr_metadata_.luminanceSettings[3]);
-    frameMeta->Release();
+        metadata.max_frame_average_light_level);
+    if (mutableFrame->SetFlags(mutableFrame->GetFlags() | bmdFrameContainsHDRMetadata) != S_OK)
+        throw std::runtime_error("Failed to set HDR metadata flag");
 }
 
 void DecklinkOutput::receive_samples_from_xstudio(int16_t *samples, unsigned long num_samps) {
@@ -1022,8 +1101,17 @@ ULONG AVOutputCallback::Release() {
 }
 
 HRESULT AVOutputCallback::ScheduledFrameCompleted(
-    IDeckLinkVideoFrame *completedFrame, BMDOutputFrameCompletionResult /*result*/) {
-    owner_->fill_decklink_video_frame(completedFrame);
+    IDeckLinkVideoFrame *completedFrame, BMDOutputFrameCompletionResult result) {
+    try {
+        if (result != bmdOutputFrameFlushed)
+            owner_->fill_decklink_video_frame(completedFrame);
+    } catch (const std::exception &e) {
+        owner_->completion_failed(completedFrame, e.what());
+        return E_FAIL;
+    } catch (...) {
+        owner_->completion_failed(completedFrame, "DeckLink video completion failed.");
+        return E_FAIL;
+    }
     return S_OK;
 }
 

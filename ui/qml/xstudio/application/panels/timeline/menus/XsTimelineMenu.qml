@@ -49,6 +49,15 @@ XsPopupMenu {
         return null
     }
 
+    function promptForMarker() {
+        dialogHelpers.textInputDialog(
+            timelineMenu.addMarker,
+            "Add Marker",
+            "Enter a name.",
+            "Marker",
+            ["Cancel", "Add"])
+    }
+
     function addMarker(new_name, button) {
         if (button == "Add") {
             theTimeline.markerModel().addMarker(
@@ -97,23 +106,7 @@ XsPopupMenu {
         menuModelName: timelineMenu.menu_model_name
         panelContext: timelineMenu.panelContext
         hotkeyUuid: add_marker_hotkey.uuid
-        onActivated: {
-            dialogHelpers.textInputDialog(
-                timelineMenu.addMarker,
-                "Add Marker",
-                "Enter a name.",
-                "Marker",
-                ["Cancel", "Add"])
-        }
-        onHotkeyActivated: {
-           if (theTimeline.have_timeline && isPlayheadActive)
-               dialogHelpers.textInputDialog(
-                   timelineMenu.addMarker,
-                   "Add Marker",
-                   "Enter a name.",
-                   "Marker",
-                   ["Cancel", "Add"])
-        }
+        onActivated: timelineMenu.promptForMarker()
    }
 
    XsMenuModelItem {

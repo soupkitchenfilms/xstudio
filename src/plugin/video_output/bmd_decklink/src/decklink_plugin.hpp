@@ -75,7 +75,6 @@ class BMDecklinkPlugin : public ui::viewport::VideoOutputPlugin {
     void make_hdr_attributes();
     void set_hdr_mode_and_metadata();
     void save_hdr_colour_prefs();
-    std::string get_ocio_display_name();
 };
 
 // We require this boiler-plate to register our custom class as a QML

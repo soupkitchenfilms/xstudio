@@ -362,6 +362,26 @@ AttributeSet Module::menu_attrs(const std::string &root_menu_name) const {
 }
 
 caf::message_handler Module::message_handler() {
+    const auto press_hotkey = [this](
+        const utility::Uuid &uuid, const std::string &context, const std::string &window) {
+        if (!connected_to_ui_)
+            return false;
+        bool handled = hotkey_pressed(uuid, context, window);
+        for (const auto &attr_uuid : dock_widget_attributes_) {
+            auto *attr = get_attribute(attr_uuid);
+            if (!attr || !attr->has_role_data(Attribute::HotkeyUuid) ||
+                uuid != attr->get_role_data<utility::Uuid>(Attribute::HotkeyUuid))
+                continue;
+            // The dock widget watches this role for a fresh toggle request.
+            nlohmann::json event;
+            event["context"] = context;
+            event["id"] = (double)rand() / RAND_MAX;
+            attr->set_role_data(Attribute::UserData, event);
+            handled = true;
+        }
+        return handled;
+    };
+
     caf::message_handler h(
         {[=](xstudio::broadcast::broadcast_down_atom, const caf::actor_addr &) {},
 
@@ -836,6 +856,53 @@ caf::message_handler Module::message_handler() {
              }
          },
 
+         [=](ui::keypress_monitor::register_hotkey_atom,
+             const utility::Uuid &uuid,
+             caf::actor listener,
+             const utility::Uuid &callback,
+             const std::string &context) -> bool {
+             if (!listener)
+                 return false;
+             auto &owner = python_hotkey_owners_[callback];
+             owner.listener = listener.address();
+             owner.contexts[uuid] = context;
+             return true;
+         },
+         [=](ui::keypress_monitor::register_hotkey_atom, const utility::Uuid &callback) {
+             python_hotkey_owners_.erase(callback);
+         },
+
+         [=](ui::keypress_monitor::hotkey_atom atom,
+             const utility::Uuid &uuid,
+             const std::string &context,
+             const std::string &window,
+             const std::string &) -> result<bool> {
+             caf::actor listener;
+             utility::Uuid callback;
+             for (const auto &[id, owner] : python_hotkey_owners_) {
+                 auto area = owner.contexts.find(uuid);
+                 if (area == owner.contexts.end())
+                     continue;
+                 const bool exact = area->second == context;
+                 if (exact || (!listener && area->second == "any")) {
+                     if (auto actor = caf::actor_cast<caf::actor>(owner.listener)) {
+                         listener = actor;
+                         callback = id;
+                         if (exact)
+                             break;
+                     }
+                 }
+             }
+             if (listener) {
+                 if (auto actor = caf::actor_cast<caf::event_based_actor *>(self()))
+                     return actor->mail(atom, callback, uuid, context).delegate(listener);
+             }
+             if (!press_hotkey(uuid, context, window))
+                 return false;
+             hotkey_released(uuid, context, false);
+             return true;
+         },
+
          [=](ui::keypress_monitor::hotkey_event_atom,
              const utility::Uuid uuid,
              bool activated,
@@ -846,32 +913,9 @@ caf::message_handler Module::message_handler() {
                  ui::keypress_monitor::hotkey_event_atom_v, uuid, activated, context, window)
                  .send(attribute_events_group_);
 
-             if (activated && connected_to_ui_ /*&&
-                 connected_viewport_names_.find(context) != connected_viewport_names_.end()*/) {
-                 hotkey_pressed(uuid, context, window);
-
-                 for (auto attr_uuid : dock_widget_attributes_) {
-                     module::Attribute *attr = get_attribute(attr_uuid);
-                     if (attr->has_role_data(Attribute::HotkeyUuid)) {
-                         if (uuid ==
-                             attr->get_role_data<utility::Uuid>(Attribute::HotkeyUuid)) {
-                             // user has hit a hotkey that toggles a docking toolbox on/off. To
-                             // get notification in the UI (QML) layer, we set the 'UserData'
-                             // role data on the attr that holds data about the dock widget.
-                             // There is a QML item in the UI layer that is watching for changes
-                             // to this data - it will get an update and can then toggle the
-                             // toolbar shown/hidden
-                             nlohmann::json event;
-                             event["context"] = context;
-                             // random num ensures the data changes every time
-                             // so notification mechanism is triggered
-                             event["id"] = (double)rand() / RAND_MAX;
-                             attr->set_role_data(Attribute::UserData, event);
-                         }
-                     }
-                 }
-
-             } else if (!activated)
+             if (activated)
+                 press_hotkey(uuid, context, window);
+             else
                  hotkey_released(uuid, context, due_to_focus_change);
          },
 

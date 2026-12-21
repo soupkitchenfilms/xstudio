@@ -475,16 +475,12 @@ void AnnotationsUI::register_hotkeys() {
         "Drawing Tools");
 }
 
-void AnnotationsUI::hotkey_pressed(
+bool AnnotationsUI::hotkey_pressed(
     const utility::Uuid &hotkey_uuid,
     const std::string &context,
     const std::string & /*window*/) {
 
-    if (hotkey_uuid == toggle_active_hotkey_) {
-
-        // tool_is_active_->set_value(!tool_is_active_->value());
-
-    } else if (hotkey_uuid == undo_hotkey_ && current_tool() != None) {
+    if (hotkey_uuid == undo_hotkey_ && current_tool() != None) {
         undo(context);
     } else if (hotkey_uuid == redo_hotkey_ && current_tool() != None) {
         redo(context);
@@ -498,7 +494,10 @@ void AnnotationsUI::hotkey_pressed(
         active_tool_->set_value(tool_name(Dropper));
     } else if (hotkey_uuid == toggle_visibility_hotkey_) {
         annotations_visible_->set_value(!annotations_visible_->value());
+    } else {
+        return false;
     }
+    return true;
 }
 
 void AnnotationsUI::hotkey_released(

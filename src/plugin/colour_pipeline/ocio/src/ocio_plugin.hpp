@@ -81,7 +81,7 @@ class OCIOColourPipeline : public ColourPipeline {
 
     void register_hotkeys() override;
 
-    void hotkey_pressed(
+    bool hotkey_pressed(
         const utility::Uuid &hotkey_uuid,
         const std::string &context,
         const std::string &window) override;

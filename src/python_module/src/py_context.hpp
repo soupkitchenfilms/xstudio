@@ -47,6 +47,8 @@ class py_context : public py_config {
 
     virtual ~py_context();
 
+    inline static thread_local bool executing_callback = false;
+
     std::optional<message> py_build_message(const py::args &xs, int skip_args=1);
     void py_send(const py::args &xs);
     void py_join(const py::args &xs);

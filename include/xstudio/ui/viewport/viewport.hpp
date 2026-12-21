@@ -445,7 +445,7 @@ class Viewport : public module::Module {
 
     utility::time_point t1_;
 
-    void hotkey_pressed(
+    bool hotkey_pressed(
         const utility::Uuid &hotkey_uuid,
         const std::string &context,
         const std::string &window) override;

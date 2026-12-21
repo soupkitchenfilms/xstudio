@@ -94,7 +94,8 @@ Item{
         focus: false
     }
 
-    Keys.forwardTo: hotkey_area
+    readonly property Item hotkeyTarget: hotkey_area
+    Keys.forwardTo: hotkeyTarget
 
     XsHotkey {
         context: "NoteHistory" + panel

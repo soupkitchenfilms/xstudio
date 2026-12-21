@@ -33,7 +33,7 @@ class AnnotationsUI : public plugin::StandardPlugin {
     void update_attrs_from_preferences(const utility::JsonStore &) override;
 
     void register_hotkeys() override;
-    void hotkey_pressed(
+    bool hotkey_pressed(
         const utility::Uuid &uuid,
         const std::string &context,
         const std::string &window) override;

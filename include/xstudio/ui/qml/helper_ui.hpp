@@ -37,6 +37,7 @@ CAF_PUSH_WARNINGS
 #include <QQmlProperty>
 #include <QQmlPropertyMap>
 #include <QQuickItem>
+#include <QQuickWindow>
 #include <QQuickPaintedItem>
 #include <QString>
 #include <QtConcurrent>
@@ -57,6 +58,31 @@ nlohmann::json mapFromValue(const QVariant &value);
 
 inline QString QStringFromStd(const std::string &str) { return QString::fromUtf8(str.c_str()); }
 inline std::string StdFromQString(const QString &str) { return str.toUtf8().constData(); }
+
+inline std::string hotkey_window_id(QQuickWindow *window) {
+    if (!window)
+        return {};
+    auto id = window->property("_xstudioHotkeyWindowId").toString();
+    if (id.isEmpty()) {
+        id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        window->setProperty("_xstudioHotkeyWindowId", id);
+    }
+    return StdFromQString(id);
+}
+
+inline QQuickWindow *hotkey_window(QObject *object) {
+    for (auto *parent = object; parent; parent = parent->parent()) {
+        if (auto *item = qobject_cast<QQuickItem *>(parent); item && item->window())
+            return item->window();
+        if (auto *window = qobject_cast<QQuickWindow *>(parent))
+            return window;
+    }
+    for (auto *context = qmlContext(object); context; context = context->parentContext()) {
+        if (auto *window = qobject_cast<QQuickWindow *>(context->contextObject()))
+            return window;
+    }
+    return nullptr;
+}
 
 /* Get the name of the window that this QObject belongs to (if any)*/
 inline QString item_window_name(QObject *obj) {

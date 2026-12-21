@@ -90,7 +90,8 @@ void VideoOutputPlugin::start(int frame_width, int frame_height) {
     if (!offscreen_viewport_)
         return;
 
-    mail(
+    // Called from the output driver's thread as well: no sender.
+    anon_mail(
         video_output_actor_atom_v,
         caf::actor_cast<caf::actor>(this),
         frame_width,
@@ -113,13 +114,13 @@ void VideoOutputPlugin::start(int frame_width, int frame_height) {
         // if the AudioDevice has the AudioBehaviourOnSilence flag set to
         // 'ContinuePushingSamplesOnSilence'
 
-        mail(utility::event_atom_v, playhead::play_atom_v).send(audio_output_);
+        anon_mail(utility::event_atom_v, playhead::play_atom_v).send(audio_output_);
     }
 }
 
 void VideoOutputPlugin::stop() {
 
-    mail(video_output_actor_atom_v, caf::actor()).send(offscreen_viewport_);
+    anon_mail(video_output_actor_atom_v, caf::actor()).send(offscreen_viewport_);
 }
 
 void VideoOutputPlugin::video_frame_consumed(const utility::time_point &frame_display_time) {

@@ -1624,11 +1624,11 @@ void Viewport::update_attrs_from_preferences(const utility::JsonStore &j) {
     Module::update_attrs_from_preferences(j);
 }
 
-void Viewport::hotkey_pressed(
+bool Viewport::hotkey_pressed(
     const utility::Uuid &hotkey_uuid, const std::string &context, const std::string &window) {
 
     if (!context.empty() && context != name())
-        return;
+        return false;
 
     if (hotkey_uuid == zoom_hotkey_) {
         zoom_mode_toggle_->set_role_data(module::Attribute::Activated, true);
@@ -1650,7 +1650,10 @@ void Viewport::hotkey_pressed(
         hover_image_select_ = true;
     } else if (hotkey_uuid == toggle_hug_) {
         hud_toggle_->set_value(!hud_toggle_->value());
+    } else {
+        return false;
     }
+    return true;
 }
 
 void Viewport::hotkey_released(

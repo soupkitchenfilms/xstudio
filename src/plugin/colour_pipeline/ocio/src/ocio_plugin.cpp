@@ -158,6 +158,8 @@ caf::message_handler OCIOColourPipeline::message_handler_extensions() {
                            auto attr = get_attribute(attr_title);
                            if (attr) {
                                attr->update_role_data_from_json(attr_role, attr_value, false);
+                               if (attr == display_ && attr_role == module::Attribute::Value)
+                                   update_views(display_->value());
                                redraw_viewport();
                            }
                        }
@@ -387,13 +389,13 @@ void OCIOColourPipeline::register_hotkeys() {
         "Viewer");
 }
 
-void OCIOColourPipeline::hotkey_pressed(
+bool OCIOColourPipeline::hotkey_pressed(
     const utility::Uuid &hotkey_uuid, const std::string &context, const std::string &window) {
 
     // Ignore hotkey events that have not come from the viewport that this
     // OCIOColourPipeline is connected to.
     if (context != viewport_name_)
-        return;
+        return false;
 
     // If user hits 'R' hotkey and we're already looking at the red channel,
     // then we revert back to RGB, same for 'G' and 'B'.
@@ -425,9 +427,12 @@ void OCIOColourPipeline::hotkey_pressed(
                 if (new_view != view_->value()) {
                     view_->set_value(new_view);
                 }
+                return true;
             }
         }
+        return false;
     }
+    return true;
 }
 
 void OCIOColourPipeline::hotkey_released(
@@ -680,7 +685,7 @@ std::string OCIOColourPipeline::view_for_source(
         view = override_view;
     } else if (!force_global_view_ && !global_settings_.global_view) {
         view = m_engine_.automatic_view(src_colour_mgmt_metadata);
-    } else if (check_shared_settings) {
+    } else if (check_shared_settings && sync_with_others_) {
         std::string _display, _view;
         stored_per_config_display_view(src_colour_mgmt_metadata, _display, _view);
         view = !_view.empty() ? _view : m_engine_.default_view(src_colour_mgmt_metadata);
@@ -694,8 +699,8 @@ std::string OCIOColourPipeline::view_for_source(
     // and the image is shown un-managed. Fall back to the display's own
     // default view instead.
     const std::string paired_display = display.empty() ? display_->value() : display;
-    if (!paired_display.empty() && !view.empty() &&
-        !m_engine_.has_view(src_colour_mgmt_metadata, view, paired_display)) {
+    if (!paired_display.empty() &&
+        (view.empty() || !m_engine_.has_view(src_colour_mgmt_metadata, view, paired_display))) {
         view = m_engine_.default_view(src_colour_mgmt_metadata, paired_display);
     }
 
@@ -720,8 +725,7 @@ void OCIOColourPipeline::stored_per_config_display_view(
             m_engine_.has_display(src_colour_mgmt_metadata, settings["Display"])) {
             display = settings["Display"];
         }
-        if (settings.contains("View") and
-            m_engine_.has_view(src_colour_mgmt_metadata, settings["View"])) {
+        if (sync_with_others_ && settings.contains("View") && settings["View"].is_string()) {
             view = settings["View"];
         }
 
@@ -929,20 +933,8 @@ void OCIOColourPipeline::update_views(const std::string &new_display) {
     const std::vector<std::string> &new_views = display_views_[new_display];
     view_->set_role_data(module::Attribute::StringChoices, new_views, false);
 
-    // Reset the view if no longer available under the new display.
-    // Prefer the automatic view when the new display supports it, otherwise
-    // use the new display's own default view — automatic_view() returns the
-    // default view of the config's DEFAULT display, which may not exist
-    // under new_display and would break the DisplayViewTransform.
-    if (std::find(new_views.begin(), new_views.end(), view_->value()) == new_views.end()) {
-        std::string new_view =
-            m_engine_.automatic_view(current_source_colour_mgmt_metadata_);
-        if (std::find(new_views.begin(), new_views.end(), new_view) == new_views.end()) {
-            new_view =
-                m_engine_.default_view(current_source_colour_mgmt_metadata_, new_display);
-        }
-        view_->set_value(new_view);
-    }
+    view_->set_value(
+        view_for_source(current_source_colour_mgmt_metadata_, true, new_display), false);
 }
 
 void OCIOColourPipeline::update_bypass(bool bypass) {
@@ -964,7 +956,7 @@ void OCIOColourPipeline::update_untonemapped(
         module::Attribute::Enabled, !untonemapped_source, false);
     view_->set_role_data(module::Attribute::Enabled, !untonemapped_source, false);
     if (untonemapped_source) {
-        view_->set_value(untonemapped_view, false);
+        view_->set_value(view_for_source(src_colour_mgmt_metadata), false);
     }
 }
 

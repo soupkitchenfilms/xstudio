@@ -42,7 +42,7 @@ struct CallbackState {
     bool running = false;
     bool closed = false;
 
-    void execute(const caf::message &msg, const xstudio::utility::Uuid &id);
+    caf::result<bool> execute(const caf::message &msg, const xstudio::utility::Uuid &id);
 
     void close() {
         {
@@ -155,6 +155,12 @@ class EventToPythonThreadLockerActor : public caf::event_based_actor {
                     xstudio::broadcast::join_broadcast_atom_v,
                     caf::actor_cast<caf::actor>(this))
                     .send(events_source);
+            },
+            [=](xstudio::ui::keypress_monitor::hotkey_atom atom,
+                const xstudio::utility::Uuid &callback,
+                const xstudio::utility::Uuid &hotkey,
+                const std::string &context) -> caf::result<bool> {
+                return state_->execute(caf::make_message(atom, hotkey, context), callback);
             },
             [=](bool) {},
             [=](message &_msg) {
@@ -528,16 +534,18 @@ void py_context::erase_func(py::function &callback_func) {
     }
 }
 
-void CallbackState::execute(
+caf::result<bool> CallbackState::execute(
     const caf::message &msg, const xstudio::utility::Uuid &callback_id) {
 
     {
         std::lock_guard lock(mutex);
         if (closed)
-            return;
+            return false;
         running = true;
     }
+    py_context::executing_callback = true;
     auto finished = xstudio::utility::make_scope_guard([this] {
+        py_context::executing_callback = false;
         std::lock_guard lock(mutex);
         running = false;
         drained.notify_all();
@@ -546,7 +554,7 @@ void CallbackState::execute(
     try {
         auto entry = functions.find(callback_id);
         if (entry == functions.end())
-            return;
+            return false;
         py::function callback_func = entry->second;
 
         // build our CAF message data into a python tuple
@@ -561,7 +569,7 @@ void CallbackState::execute(
                         R"(Unable to add element of type B ")",
                         std::string(meta_obj.type_name),
                         R"(" to message: type is unknown to CAF)");
-                    return;
+                    return false;
                 }
                 auto obj = kvp->second->to_object(msg, i);
                 PyTuple_SetItem(result.ptr(), static_cast<int>(i), obj.release().ptr());
@@ -572,16 +580,17 @@ void CallbackState::execute(
                     " from message: ",
                     "could not get portable name of ",
                     tid);
-                return;
+                return false;
             }
         }
 
         // run the callback
-        callback_func(result);
+        return callback_func(result).is(py::bool_(true));
 
     } catch (std::exception &e) {
 
         spdlog::warn("{} {}", __PRETTY_FUNCTION__, e.what());
+        return caf::make_error(caf::sec::runtime_error, e.what());
     }
 }
 

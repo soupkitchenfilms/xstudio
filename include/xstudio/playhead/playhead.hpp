@@ -117,7 +117,7 @@ class PlayheadBase : public module::Module {
     void disconnect_from_ui() override;
 
     bool pointer_event(const ui::PointerEvent &) override;
-    void hotkey_pressed(
+    bool hotkey_pressed(
         const utility::Uuid &hotkey_uuid,
         const std::string &context,
         const std::string &window) override;

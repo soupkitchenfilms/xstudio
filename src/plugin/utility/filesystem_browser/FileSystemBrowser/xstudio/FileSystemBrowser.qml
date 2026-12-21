@@ -61,7 +61,8 @@ Item {
         target: hotkey_area
     }
 
-    Keys.forwardTo: hotkey_area
+    readonly property Item hotkeyTarget: hotkey_area
+    Keys.forwardTo: hotkeyTarget
 
     function jumpSelection(step) {
 
@@ -150,6 +151,7 @@ Item {
         context: "fsb"
         sequence:  "Down"
         name: "Step Down"
+        enabled: viewMode === 3
         description: "When using the File Browser in thumbnail mode use this hotkey to quickly step down through the media items found by the scan and start an immediate preview."
         onActivated: {
             if (viewMode === 3) {
@@ -163,6 +165,7 @@ Item {
         context: "fsb"
         sequence:  "Down"
         name: "Step Down"
+        enabled: viewMode === 3
         description: "When using the File Browser in thumbnail mode use this hotkey to quickly step down through the media items found by the scan and start an immediate preview."
         onActivated: {
             if (viewMode === 3) {

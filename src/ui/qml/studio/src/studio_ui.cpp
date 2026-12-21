@@ -6,7 +6,9 @@
 #include "xstudio/atoms.hpp"
 #include "xstudio/plugin_manager/plugin_manager.hpp"
 #include "xstudio/session/session_actor.hpp"
+#include "xstudio/ui/keyboard.hpp"
 #include "xstudio/ui/qml/studio_ui.hpp"
+#include "xstudio/ui/qml/qml_viewport.hpp"
 #include "xstudio/utility/helpers.hpp"
 #include "xstudio/utility/json_store.hpp"
 #include "xstudio/utility/logging.hpp"
@@ -14,6 +16,8 @@
 CAF_PUSH_WARNINGS
 #include <QClipboard>
 #include <QGuiApplication>
+#include <QMetaMethod>
+#include <QQuickWindow>
 CAF_POP_WARNINGS
 
 using namespace caf;
@@ -41,10 +45,73 @@ StudioUI::~StudioUI() {
         vp->stop();
         delete vp;
     }
+    anon_mail(ui::keypress_monitor::hotkey_atom_v, std::string(), std::string(), std::string())
+        .send(system().registry().get<caf::actor>(keyboard_events));
+    system().registry().erase(ui::studio_ui_thread_registry_key());
     system().registry().erase(studio_ui_registry);
     snapshot_offscreen_viewport_->stop();
     system().registry().erase(offscreen_viewport_registry);
     delete snapshot_offscreen_viewport_;
+}
+
+void StudioUI::publishHotkeyFocus() {
+    // While another app is active (a Stream Deck press, say), keep the last
+    // snapshot so named hotkeys still reach their owners.
+    if (QGuiApplication::applicationState() != Qt::ApplicationActive)
+        return;
+
+    for (const auto &connection : focus_connections_)
+        disconnect(connection);
+    focus_connections_.clear();
+
+    auto *window = qobject_cast<QQuickWindow *>(QGuiApplication::focusWindow());
+    QString context;
+    if (window)
+        focus_connections_.push_back(connect(
+            window, &QWindow::visibleChanged, this, &StudioUI::publishHotkeyFocus));
+    if (window && window->isVisible()) {
+        for (auto *item = window->activeFocusItem(); item; item = item->parentItem()) {
+            if (item->flags().testFlag(QQuickItem::ItemAcceptsInputMethod) ||
+                item->inherits("QQuickTextInput") || item->inherits("QQuickTextEdit"))
+                break;
+
+            auto *target = item;
+            const int index = item->metaObject()->indexOfProperty("hotkeyTarget");
+            if (index >= 0) {
+                const auto property = item->metaObject()->property(index);
+                const auto slot = metaObject()->indexOfSlot("publishHotkeyFocus()");
+                focus_connections_.push_back(connect(
+                    item, property.notifySignal(), this, metaObject()->method(slot)));
+                target = property.read(item).value<QQuickItem *>();
+                if (!target || target->window() != window)
+                    break;
+            }
+            if (auto *area = qobject_cast<KeyEventsItem *>(target)) {
+                context = area->context();
+                focus_connections_.push_back(connect(
+                    area, &KeyEventsItem::contextChanged, this, &StudioUI::publishHotkeyFocus));
+            } else if (auto *viewport = qobject_cast<QMLViewport *>(target)) {
+                context = viewport->name();
+                focus_connections_.push_back(connect(
+                    viewport, &QMLViewport::nameChanged, this, &StudioUI::publishHotkeyFocus));
+            } else if (target == item) {
+                continue;
+            }
+            focus_connections_.push_back(connect(
+                target, &QQuickItem::visibleChanged, this, &StudioUI::publishHotkeyFocus));
+            focus_connections_.push_back(connect(
+                target, &QQuickItem::enabledChanged, this, &StudioUI::publishHotkeyFocus));
+            if (!target->isVisible() || !target->isEnabled() || context == "configuration")
+                context.clear();
+            break;
+        }
+    }
+    anon_mail(
+        ui::keypress_monitor::hotkey_atom_v,
+        StdFromQString(context),
+        hotkey_window_id(window),
+        window ? StdFromQString(window->objectName()) : std::string())
+        .send(system().registry().get<caf::actor>(keyboard_events));
 }
 
 void StudioUI::init(actor_system &system_) {
@@ -85,6 +152,13 @@ void StudioUI::init(actor_system &system_) {
 
     // put ourselves in the registry
     system().registry().template put<caf::actor>(studio_ui_registry, as_actor());
+    system().registry().put(ui::studio_ui_thread_registry_key(), as_actor());
+
+    connect(qGuiApp, &QGuiApplication::focusObjectChanged, this, &StudioUI::publishHotkeyFocus);
+    connect(qGuiApp, &QGuiApplication::focusWindowChanged, this, &StudioUI::publishHotkeyFocus);
+    connect(
+        qGuiApp, &QGuiApplication::applicationStateChanged, this, &StudioUI::publishHotkeyFocus);
+    publishHotkeyFocus();
 
     set_message_handler([=](actor_companion * /*self_*/) -> message_handler {
         return {

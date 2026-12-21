@@ -3077,7 +3077,7 @@ void PlayheadActor::attribute_changed(const utility::Uuid &attr_uuid, const int 
     }
 }
 
-void PlayheadActor::hotkey_pressed(
+bool PlayheadActor::hotkey_pressed(
     const utility::Uuid &hotkey_uuid, const std::string &context, const std::string &window) {
 
     // If the context contains 'viewport' the hotkey was hit while a viewport
@@ -3086,7 +3086,7 @@ void PlayheadActor::hotkey_pressed(
     if (active_viewports_.empty() ||
         (context.find("viewport") != std::string::npos &&
          active_viewports_.find(context) == active_viewports_.end())) {
-        return;
+        return false;
     }
 
     if (hotkey_uuid == move_selection_down_hotkey_) {
@@ -3181,8 +3181,9 @@ void PlayheadActor::hotkey_pressed(
         }
 
     } else {
-        PlayheadBase::hotkey_pressed(hotkey_uuid, context, window);
+        return PlayheadBase::hotkey_pressed(hotkey_uuid, context, window);
     }
+    return true;
 }
 
 void PlayheadActor::hotkey_released(

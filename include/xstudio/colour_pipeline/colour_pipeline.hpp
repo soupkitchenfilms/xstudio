@@ -37,6 +37,7 @@ namespace colour_pipeline {
         float order_index_;
         [[nodiscard]] size_t size() const;
         std::any user_data_;
+        std::string output_display_;
 
         void set_cache_id(const std::string &id) { cache_id_ = id; }
         [[nodiscard]] const std::string &cache_id() const { return cache_id_; }

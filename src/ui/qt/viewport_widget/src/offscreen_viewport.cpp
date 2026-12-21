@@ -419,6 +419,7 @@ OffscreenViewport::OffscreenViewport(const std::string name, bool sync_with_main
                                         false,
                                         tp);
                                 } catch (std::exception &e) {
+                                    new_frame.reset();
                                     spdlog::warn("{} {}", __PRETTY_FUNCTION__, e.what());
                                 }
                                 anon_mail(new_frame).send(video_output_actor_);
@@ -1349,6 +1350,23 @@ void OffscreenViewport::renderToImageBuffer(
 
     post_draw_hook_->viewport_capture_gl_framebuffer(
         texId_, fboId_, w, h, format, destination_image);
+    if (video_output_actor_ && destination_image) {
+        const auto images = xstudio_viewport_->on_screen_frames();
+        std::vector<std::string> displays;
+        if (images && images->layout_data()) {
+            for (const int idx : images->layout_data()->image_draw_order_hint_) {
+                const auto &image = images->onscreen_image(idx);
+                if (!image || image.invisible())
+                    continue;
+                const auto &pipeline = image.colour_pipe_data();
+                displays.push_back(
+                    pipeline && !pipeline->operations().empty()
+                        ? pipeline->operations().back()->output_display_
+                        : std::string());
+            }
+        }
+        destination_image->params()["output_displays"] = displays;
+    }
 }
 
 void OffscreenViewport::receive_change_notification(Viewport::ChangeCallbackId id) {

@@ -229,7 +229,7 @@ class GlobalAudioOutputActor : public caf::event_based_actor, module::Module {
         return behavior_.or_else(module::Module::message_handler());
     }
 
-    void hotkey_pressed(
+    bool hotkey_pressed(
         const utility::Uuid &hotkey_uuid,
         const std::string &context,
         const std::string &window) override;

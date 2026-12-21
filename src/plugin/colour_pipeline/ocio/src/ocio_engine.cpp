@@ -69,8 +69,10 @@ ColourOperationDataPtr OCIOEngine::linear_to_display_op_data(
 
     OCIO::ConstConfigRcPtr config = get_ocio_config(src_colour_mgmt_metadata);
     OCIO::ContextRcPtr context    = setup_ocio_context(src_colour_mgmt_metadata);
+    if (!bypass)
+        data->output_display_ = display.empty() ? config->getDefaultDisplay() : display;
     OCIO::TransformRcPtr transform =
-        display_transform(src_colour_mgmt_metadata, display, view, bypass);
+        display_transform(src_colour_mgmt_metadata, data->output_display_, view, bypass);
 
     // CDLs will be turned into uniform baked transforms in the generated shader.
     DynamicCDLMap cdls;
@@ -120,8 +122,9 @@ ColourOperationDataPtr OCIOEngine::linear_to_display_op_data(
 
     // Cache ID needs to contain the shot specific grades as the shader
     // will be identical otherwise and individual shots won't get proper
-    // grades applied.
-    data->set_cache_id(to_string(PLUGIN_UUID) + shader_builder.getCacheString());
+    // grades applied. Display aliases can share a shader but signal different outputs.
+    data->set_cache_id(
+        to_string(PLUGIN_UUID) + shader_builder.getCacheString() + "|" + data->output_display_);
 
     return data;
 }

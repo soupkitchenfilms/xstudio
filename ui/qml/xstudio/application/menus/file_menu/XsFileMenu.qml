@@ -33,9 +33,6 @@ Item {
         sequence: "Ctrl+S"
         name: "Save Session"
         description: "Saves the current session to disk using the last loaded or saved file path."
-        onActivated: {
-
-        }
     }
 
     XsHotkey {

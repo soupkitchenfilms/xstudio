@@ -427,14 +427,17 @@ void GlobalAudioOutputActor::attribute_changed(const utility::Uuid &attr_uuid, c
     Module::attribute_changed(attr_uuid, role);
 }
 
-void GlobalAudioOutputActor::hotkey_pressed(
+bool GlobalAudioOutputActor::hotkey_pressed(
     const utility::Uuid &hotkey_uuid, const std::string &context, const std::string &window) {
 
     if (hotkey_uuid == mute_hotkey_) {
         muted_->set_value(!muted_->value());
     } else if (hotkey_uuid == audio_scrubbing_hotkey_) {
         audio_scrubbing_->set_value(!audio_scrubbing_->value());
+    } else {
+        return false;
     }
+    return true;
 }
 
 caf::actor GlobalAudioOutputActor::independent_output(const utility::Uuid &playhead_uuid) {

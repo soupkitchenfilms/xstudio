@@ -26,7 +26,8 @@ Rectangle{
     Item {
         anchors.fill: parent
         focus: true
-        Keys.forwardTo: view
+        readonly property Item hotkeyTarget: view
+        Keys.forwardTo: hotkeyTarget
     }
 
     property real panelPadding: elementsVisible || tabBarVisible ||

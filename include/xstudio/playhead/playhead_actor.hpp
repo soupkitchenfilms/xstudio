@@ -101,7 +101,7 @@ class PlayheadActor : public caf::event_based_actor, public PlayheadBase {
 
   protected:
     void attribute_changed(const utility::Uuid &attr_uuid, const int /*role*/) override;
-    void hotkey_pressed(
+    bool hotkey_pressed(
         const utility::Uuid &hotkey_uuid,
         const std::string &context,
         const std::string &window) override;

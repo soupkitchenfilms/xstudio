@@ -253,11 +253,6 @@ void BMDecklinkPlugin::attribute_changed(const utility::Uuid &attribute_uuid, co
             set_pc_audio_muting();
         } else if (attribute_uuid == sdi_output_is_running_->uuid()) {
             set_pc_audio_muting();
-            // Re-evaluate 'Auto PQ' against the currently selected OCIO
-            // display — otherwise it is only computed at startup and when
-            // the HDR settings themselves change, so switching the SDI
-            // output's OCIO Display never updates the HDR metadata.
-            set_hdr_mode_and_metadata();
         } else if (attribute_uuid == hdr_presets_->uuid()) {
 
             if (hdr_presets_data_.contains(hdr_presets_->value())) {
@@ -276,6 +271,7 @@ void BMDecklinkPlugin::attribute_changed(const utility::Uuid &attribute_uuid, co
             hdr_metadata_settings_uuids_.find(attribute_uuid) !=
                 hdr_metadata_settings_uuids_.end()) {
             set_hdr_mode_and_metadata();
+            anon_mail(playhead::redraw_viewport_atom_v).send(offscreen_viewport());
             if (!prefs_save_scheduled_) {
                 prefs_save_scheduled_ = true;
                 delayed_anon_send(
@@ -506,19 +502,6 @@ void BMDecklinkPlugin::set_hdr_mode_and_metadata() {
     auto p        = eotf_modes.find(hdr_mode_->value());
     metadata.EOTF = p != eotf_modes.end() ? p->second : 0;
 
-    if (metadata.EOTF == -1) {
-        // auto turn on HDR mode if the ocio display includes the string
-        // 'ocio_display_hdr_match_string_' which was set from our preferences. So for example,
-        // if ocio_display_hdr_match_string_ is 'hdr' then if the ocio display is 'Screening
-        // Room (HDR)' then HDR output is turned on
-        if (utility::to_lower(get_ocio_display_name()).find(ocio_display_hdr_match_string_) !=
-            std::string::npos) {
-            metadata.EOTF = 2; // PQ (Perceptual Quantization or something)
-        } else {
-            metadata.EOTF = 0;
-        }
-    }
-
     auto q                = colourspaces.find(colourspace_->value());
     metadata.colourspace_ = q != colourspaces.end() ? q->second : bmdColorspaceRec709;
 
@@ -526,11 +509,12 @@ void BMDecklinkPlugin::set_hdr_mode_and_metadata() {
         metadata.referencePrimaries[i] = hdr_metadata_settings_[i]->value();
     }
 
-    for (size_t i = 0; i < hdr_metadata_lightlevel_.size(); ++i) {
-        metadata.luminanceSettings[i] = hdr_metadata_lightlevel_[i]->value();
-    }
+    metadata.min_mastering_luminance = hdr_metadata_lightlevel_[0]->value();
+    metadata.max_mastering_luminance = hdr_metadata_lightlevel_[1]->value();
+    metadata.max_content_light_level = hdr_metadata_lightlevel_[2]->value();
+    metadata.max_frame_average_light_level = hdr_metadata_lightlevel_[3]->value();
 
-    dcl_output_->set_hdr_metadata(metadata);
+    dcl_output_->set_hdr_metadata(metadata, ocio_display_hdr_match_string_);
 }
 
 void BMDecklinkPlugin::save_hdr_colour_prefs() {
@@ -554,29 +538,6 @@ void BMDecklinkPlugin::save_hdr_colour_prefs() {
         spdlog::warn("{} {}", __PRETTY_FUNCTION__, e.what());
     }
     prefs_save_scheduled_ = false;
-}
-
-std::string BMDecklinkPlugin::get_ocio_display_name() {
-
-    if (!colour_pipeline())
-        return {};
-
-    try {
-
-        scoped_actor sys{system()};
-
-        auto ocio_display = utility::request_receive<utility::JsonStore>(
-            *sys, colour_pipeline(), module::attribute_value_atom_v, std::string("Display"));
-
-        if (ocio_display.is_string()) {
-            return ocio_display.get<std::string>();
-        }
-
-    } catch (const std::exception &e) {
-        spdlog::warn("{} {}", __PRETTY_FUNCTION__, e.what());
-    }
-
-    return {};
 }
 
 BMDecklinkPlugin::~BMDecklinkPlugin() = default;

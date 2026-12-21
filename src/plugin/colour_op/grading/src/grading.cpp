@@ -759,7 +759,7 @@ void GradingTool::register_hotkeys() {
         "Redoes your last undone edit on an annotation");
 }
 
-void GradingTool::hotkey_pressed(
+bool GradingTool::hotkey_pressed(
     const utility::Uuid &hotkey_uuid,
     const std::string & /*context*/,
     const std::string & /*window*/) {
@@ -779,7 +779,10 @@ void GradingTool::hotkey_pressed(
 
         redo();
         redraw_viewport();
+    } else {
+        return false;
     }
+    return true;
 }
 
 bool GradingTool::pointer_event(const ui::PointerEvent &e) {

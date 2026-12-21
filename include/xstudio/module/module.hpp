@@ -164,10 +164,10 @@ class Module {
 
     // re-implement to handle viewport hotkey events. context argument indicates where the
     // hotkey was pressed (e.g. 'main_viewport', 'popout_viewport' etc.)
-    virtual void hotkey_pressed(
+    virtual bool hotkey_pressed(
         const utility::Uuid & /*hotkey_uuid*/,
         const std::string & /*context*/,
-        const std::string & /*window*/) {}
+        const std::string & /*window*/) { return false; }
 
     // re-implement to handle viewport hotkey release events
     virtual void hotkey_released(
@@ -402,6 +402,11 @@ class Module {
     void attribute_changed(const utility::Uuid &attr_uuid, const int role_id, bool notify);
     void add_attribute(Attribute *attr);
 
+    struct PythonHotkeyOwner {
+        caf::actor_addr listener;
+        std::map<utility::Uuid, std::string> contexts;
+    };
+    std::map<utility::Uuid, PythonHotkeyOwner> python_hotkey_owners_;
     caf::actor keypress_monitor_actor_;
     caf::actor keyboard_and_mouse_group_;
     caf::actor attribute_events_group_;
