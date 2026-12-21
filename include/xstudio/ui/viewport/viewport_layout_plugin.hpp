@@ -113,7 +113,7 @@ class ViewportLayoutPlugin : public plugin::StandardPlugin {
         LayoutDataRP rp);
 
     [[nodiscard]] media_reader::ImageSetLayoutDataPtr
-    python_layout_data_to_ours(const utility::JsonStore &python_data) const;
+    python_layout_data_to_ours(const utility::JsonStore &python_data, size_t image_count) const;
 
     caf::message_handler message_handler_extensions() override { return handler_; }
 
@@ -124,7 +124,11 @@ class ViewportLayoutPlugin : public plugin::StandardPlugin {
 
     std::map<std::string, std::map<size_t, media_reader::ImageSetLayoutDataPtr>> layouts_cache_;
 
-    std::map<size_t, std::vector<LayoutDataRP>> pending_responses_;
+    struct PendingLayout {
+        media_reader::ImageSetLayoutDataPtr fallback;
+        std::vector<LayoutDataRP> responses;
+    };
+    std::map<std::pair<std::string, size_t>, PendingLayout> pending_responses_;
 
     const bool is_python_plugin_;
 

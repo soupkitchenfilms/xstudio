@@ -2,7 +2,10 @@
 #include <caf/all.hpp>
 #include <caf/actor_registry.hpp>
 
+#include <algorithm>
+#include <charconv>
 #include <chrono>
+#include <cmath>
 
 #include "xstudio/ui/viewport/viewport_layout_plugin.hpp"
 #include "xstudio/ui/viewport/viewport_renderer_base.hpp"
@@ -53,32 +56,44 @@ void ViewportLayoutPlugin::init() {
             try {
 
                 size_t hash;
-                auto h = python_plugin_layout["hash"].get<std::string>();
-                sscanf(h.c_str(), "%zu", &hash);
+                auto h = python_plugin_layout.at("hash").get<std::string>();
+                const auto end = h.data() + h.size();
+                const auto parsed = std::from_chars(h.data(), end, hash);
+                if (parsed.ec != std::errc() || parsed.ptr != end)
+                    throw std::runtime_error("Invalid layout hash");
                 std::ignore =
                     mail(viewport_layout_atom_v, layout_mode, python_plugin_layout, hash)
                         .delegate(caf::actor_cast<caf::actor>(this));
 
             } catch (std::exception &e) {
                 spdlog::warn("{} {}", __PRETTY_FUNCTION__, e.what());
+                for (auto it = pending_responses_.begin(); it != pending_responses_.end();) {
+                    if (it->first.first != layout_mode) {
+                        ++it;
+                        continue;
+                    }
+                    for (auto &rp : it->second.responses)
+                        rp.deliver(it->second.fallback);
+                    it = pending_responses_.erase(it);
+                }
             }
         },
         [=](viewport_layout_atom,
             const std::string &layout_mode,
             const JsonStore &python_plugin_layout,
             size_t hash) {
-            media_reader::ImageSetLayoutDataPtr layout_data =
-                python_layout_data_to_ours(python_plugin_layout);
-            if (layout_data) {
+            auto p = pending_responses_.find({layout_mode, hash});
+            if (p == pending_responses_.end())
+                return;
+            auto layout_data = python_layout_data_to_ours(
+                python_plugin_layout, p->second.fallback->image_transforms_.size());
+            if (layout_data)
                 layouts_cache_[layout_mode][hash] = layout_data;
-                auto p                            = pending_responses_.find(hash);
-                if (p != pending_responses_.end()) {
-                    for (auto &rp : p->second) {
-                        rp.deliver(layout_data);
-                    }
-                    pending_responses_.erase(p);
-                }
-            }
+            else
+                layout_data = p->second.fallback;
+            for (auto &rp : p->second.responses)
+                rp.deliver(layout_data);
+            pending_responses_.erase(p);
         },
         [=](viewport_layout_atom,
             const std::string &layout_mode,
@@ -135,23 +150,18 @@ void ViewportLayoutPlugin::do_layout(
     const std::string &layout_mode,
     const media_reader::ImageBufDisplaySetPtr &image_set,
     media_reader::ImageSetLayoutData &layout_data) {
-    // For the default layout, the image(s) are not transformed in any way.
-    // We just need to set the aspect of the layout, which is the same as
-    // the image aspect for the hero image
-    const media_reader::ImageBufPtr &hero_image =
-        image_set->onscreen_image(image_set->hero_sub_playhead_index());
-
-    layout_data.layout_aspect_ = image_layout_aspect(hero_image);
-
-    // this fills image_transform_matrices with unity matrices
-    layout_data.image_transforms_.resize(image_set->num_onscreen_images());
-
-    // we only draw the 'hero' image. No compositing or any other layout stuff
-    // to do.
-    layout_data.image_draw_order_hint_ =
-        std::vector<int>(1, image_set->hero_sub_playhead_index());
-
-    layout_data.draw_hero_overlays_only_ = true;
+    const int count = image_set->num_onscreen_images();
+    layout_data.image_transforms_.resize(count);
+    layout_data.layout_aspect_ = 1.0f;
+    layout_data.draw_hero_overlays_only_ = false;
+    if (count) {
+        const int hero = std::clamp(image_set->hero_sub_playhead_index(), 0, count - 1);
+        layout_data.image_draw_order_hint_ = {hero};
+        const float aspect = image_layout_aspect(image_set->onscreen_image(hero));
+        if (std::isfinite(aspect) && aspect > 0.0f)
+            layout_data.layout_aspect_ = aspect;
+        layout_data.draw_hero_overlays_only_ = hero == image_set->hero_sub_playhead_index();
+    }
 }
 
 void ViewportLayoutPlugin::__do_layout(
@@ -168,13 +178,20 @@ void ViewportLayoutPlugin::__do_layout(
         // as it handles integers differently, so we stringify the hash. Python plugin then
         // sends back the layout data with the hash as a string which we need to decode to
         // size_t again.
+        auto &pending = pending_responses_[{layout_mode, image_set->images_layout_hash()}];
+        pending.responses.push_back(rp);
+        if (!pending.fallback) {
+            auto fallback = std::make_shared<media_reader::ImageSetLayoutData>();
+            ViewportLayoutPlugin::do_layout(layout_mode, image_set, *fallback);
+            fallback->compute_hash();
+            pending.fallback = fallback;
+        }
         mail(
             viewport_layout_atom_v,
             layout_mode,
             image_set->as_json(),
             fmt::format("{}", image_set->images_layout_hash()))
             .send(event_group_);
-        pending_responses_[image_set->images_layout_hash()].push_back(rp);
         return;
     }
 
@@ -215,15 +232,18 @@ void ViewportLayoutPlugin::__do_layout(
 }*/
 
 media_reader::ImageSetLayoutDataPtr
-ViewportLayoutPlugin::python_layout_data_to_ours(const utility::JsonStore &python_data) const {
-    auto result = new media_reader::ImageSetLayoutData;
-
+ViewportLayoutPlugin::python_layout_data_to_ours(
+    const utility::JsonStore &python_data, size_t image_count) const {
+    auto result = std::make_shared<media_reader::ImageSetLayoutData>();
     try {
-
-
-        if (python_data.contains("layout_aspect_ratio")) {
-            result->layout_aspect_ = python_data["layout_aspect_ratio"].get<float>();
-        }
+        const auto number = [](const nlohmann::json &value) {
+            if (!value.is_number())
+                throw std::runtime_error("Expected a numeric layout value");
+            return value.get<float>();
+        };
+        result->layout_aspect_ = number(python_data.at("layout_aspect_ratio"));
+        if (!std::isfinite(result->layout_aspect_) || result->layout_aspect_ <= 0.0f)
+            throw std::runtime_error("Invalid layout aspect ratio");
 
         if (python_data.contains("draw_hero_overlays_only")) {
             result->draw_hero_overlays_only_ =
@@ -235,6 +255,8 @@ ViewportLayoutPlugin::python_layout_data_to_ours(const utility::JsonStore &pytho
         if (python_data.contains("image_draw_order")) {
             if (python_data["image_draw_order"].is_array()) {
                 for (const auto &v : python_data["image_draw_order"]) {
+                    if (!v.is_number_integer() || v < 0 || v >= image_count)
+                        throw std::runtime_error("Invalid image draw index");
                     result->image_draw_order_hint_.push_back(v.get<int>());
                 }
             } else {
@@ -245,22 +267,23 @@ ViewportLayoutPlugin::python_layout_data_to_ours(const utility::JsonStore &pytho
         }
 
         if (python_data.contains("transforms")) {
-            if (python_data["transforms"].is_array()) {
+            if (python_data["transforms"].is_array() &&
+                python_data["transforms"].size() == image_count) {
                 for (const auto &v : python_data["transforms"]) {
                     if (v.is_array() && v.size() == 16) {
                         // SKF 0019: full row-major 4x4 from python
                         Imath::M44f m;
                         for (int r = 0; r < 4; ++r)
                             for (int c = 0; c < 4; ++c)
-                                m[r][c] = v[r * 4 + c].get<float>();
+                                m[r][c] = number(v[r * 4 + c]);
                         result->image_transforms_.push_back(m);
                     } else if (v.is_array() && v.size() == 7) {
                         // SKF 0019: (tx, ty, sx, sy, rotate_degrees, flipH, flipV) —
                         // everything a conform reposition needs: scale/flip, then
                         // rotate, then translate (in normalised image space)
-                        const float tx = v[0].get<float>(), ty = v[1].get<float>();
-                        const float sx = v[2].get<float>(), sy = v[3].get<float>();
-                        const float rot = v[4].get<float>() * 3.14159265358979f / 180.0f;
+                        const float tx = number(v[0]), ty = number(v[1]);
+                        const float sx = number(v[2]), sy = number(v[3]);
+                        const float rot = number(v[4]) * 3.14159265358979f / 180.0f;
                         const float fh = v[5].get<bool>() ? -1.0f : 1.0f;
                         const float fv = v[6].get<bool>() ? -1.0f : 1.0f;
                         Imath::M44f m;
@@ -269,20 +292,25 @@ ViewportLayoutPlugin::python_layout_data_to_ours(const utility::JsonStore &pytho
                         m.scale(Imath::V3f(sx * fh, sy * fv, 1.0f));
                         result->image_transforms_.push_back(m);
                     } else if (v.is_array() && v.size() == 3) {
-                        float tx = v[0].get<float>();
-                        float ty = v[1].get<float>();
-                        float s  = v[2].get<float>();
+                        float tx = number(v[0]);
+                        float ty = number(v[1]);
+                        float s  = number(v[2]);
                         Imath::M44f m;
                         m.translate(Imath::V3f(tx, ty, 0.0f));
                         m.scale(Imath::V3f(s, s, 1.0f));
                         result->image_transforms_.push_back(m);
                     } else {
                         throw std::runtime_error(
-                            "Elements of transforms entry must be an array of 3 floats.");
+                            "Expected a transform with 3, 7 or 16 elements.");
                     }
+                    const auto &matrix = result->image_transforms_.back();
+                    for (const auto &row : matrix.x)
+                        for (float element : row)
+                            if (!std::isfinite(element))
+                                throw std::runtime_error("Invalid transform value");
                 }
             } else {
-                throw std::runtime_error("transforms entry must be an array");
+                throw std::runtime_error("Expected one transform per image");
             }
         } else {
             throw std::runtime_error("expected transforms entry");
@@ -290,9 +318,11 @@ ViewportLayoutPlugin::python_layout_data_to_ours(const utility::JsonStore &pytho
 
     } catch (std::exception &e) {
         spdlog::warn("{} {}", __PRETTY_FUNCTION__, e.what());
+        return {};
     }
 
-    return media_reader::ImageSetLayoutDataPtr(result);
+    result->compute_hash();
+    return result;
 }
 
 void ViewportLayoutPlugin::add_layout_settings_attribute(

@@ -48,7 +48,7 @@ class AnnotationsCore : public plugin::StandardPlugin {
     friend class CreateBookmark;
     friend class ClearAnnotation;
 
-    void make_bookmark_for_annotations(const media::AVFrameID &id, const utility::Uuid &mb_id);
+    bool make_bookmark_for_annotations(const media::AVFrameID &id, const utility::Uuid &mb_id);
 
   private:
     void receive_annotation_data(const utility::JsonStore &payload);
@@ -71,6 +71,8 @@ class AnnotationsCore : public plugin::StandardPlugin {
         Imath::V2f start_point;
         Imath::V2f drag_start;
         utility::Uuid edited_bookmark_id;
+        utility::Uuid pending_bookmark_id;
+        bookmark::AnnotationBasePtr pending_annotation;
         HandleHoverState caption_handle_over_state_ = {HandleHoverState::NotHovered};
         std::size_t skip_render_caption_id          = {0};
         utility::Uuid user_id;
@@ -146,6 +148,7 @@ class AnnotationsCore : public plugin::StandardPlugin {
 
     void redo(LiveEditData &user_edit_data);
 
+    void save_pending_annotation(LiveEditData &user_edit_data);
     void push_live_edit_to_bookmark(LiveEditData &user_edit_data);
 
     void broadcast_live_stroke(
@@ -222,10 +225,10 @@ class AnnotationsCore : public plugin::StandardPlugin {
     PerUserUndoRedo undo_redo_impl_;
 
     template <typename T, typename... TT>
-    void undoable_action(
+    bool undoable_action(
         bool concat, LiveEditData &user_edit_data, Annotation *annotation, TT &&...args) {
 
-        undo_redo_impl_.undoable_action<T>(
+        return undo_redo_impl_.undoable_action<T>(
             concat,
             user_edit_data->user_id,
             user_edit_data->edited_bookmark_id,
@@ -234,10 +237,9 @@ class AnnotationsCore : public plugin::StandardPlugin {
     }
 
     template <typename T, typename... TT>
-    void undoable_action(LiveEditData &user_edit_data, Annotation *annotation, TT &&...args) {
+    bool undoable_action(LiveEditData &user_edit_data, Annotation *annotation, TT &&...args) {
 
-        undo_redo_impl_.undoable_action<T>(
-            user_edit_data->user_id, user_edit_data->edited_bookmark_id, *annotation, args...);
+        return undoable_action<T>(false, user_edit_data, annotation, args...);
     }
 
     std::set<LiveEditData> bookmark_update_queue_;

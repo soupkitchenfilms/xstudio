@@ -15,10 +15,7 @@ class UndoableAction {
     virtual bool undo(Annotation **annotation) = 0;
 
     bool __redo(Annotation **annotation) {
-        bool rt = redo(annotation);
-        if (concat_action_)
-            rt |= concat_action_->__redo(annotation);
-        return rt;
+        return redo(annotation) && (!concat_action_ || concat_action_->__redo(annotation));
     }
 
     bool __undo(Annotation **annotation) {
@@ -122,41 +119,22 @@ class PerUserUndoRedo : private std::map<utility::Uuid, UndoRedoListPtr> {
     PerUserUndoRedo() = default;
 
     template <typename T, typename... TT>
-    void undoable_action(
+    bool undoable_action(
         const bool concat,
         const utility::Uuid &user_id,
         utility::Uuid bookmark_id,
         Annotation &annotation,
         TT &&...args) {
 
-        // create the undo/redo action
-        auto action = new T(args...);
-
-        if (concat) {
-            user_undo_history(user_id).concat_action(action, bookmark_id);
-        } else {
-            user_undo_history(user_id).add_action(action, bookmark_id);
-        }
+        auto action = std::make_unique<T>(args...);
         Annotation *a = &annotation;
-        // now we 'do' the action
-        action->redo(&a);
-    }
-
-    template <typename T, typename... TT>
-    void undoable_action(
-        const utility::Uuid &user_id,
-        utility::Uuid bookmark_id,
-        Annotation &annotation,
-        TT &&...args) {
-
-        // create the undo/redo action
-        auto action = new T(args...);
-
-        user_undo_history(user_id).add_action(action, bookmark_id);
-
-        Annotation *a = &annotation;
-        // now we 'do' the action
-        action->redo(&a);
+        if (!action->redo(&a))
+            return false;
+        if (concat)
+            user_undo_history(user_id).concat_action(action.release(), bookmark_id);
+        else
+            user_undo_history(user_id).add_action(action.release(), bookmark_id);
+        return true;
     }
 
     utility::Uuid get_bookmark_id_for_next_undo(const utility::Uuid &user_id) {

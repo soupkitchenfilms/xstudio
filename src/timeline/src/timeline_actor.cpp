@@ -6,6 +6,7 @@
 #include <opentimelineio/timeline.h>
 #include <opentimelineio/gap.h>
 #include <opentimelineio/clip.h>
+#include <opentimelineio/effect.h>
 #include <opentimelineio/marker.h>
 #include <opentimelineio/track.h>
 #include <opentimelineio/externalReference.h>
@@ -27,6 +28,7 @@
 #include "xstudio/utility/chrono.hpp"
 #include "xstudio/utility/helpers.hpp"
 #include "xstudio/utility/logging.hpp"
+#include "xstudio/utility/string_helpers.hpp"
 #include "xstudio/utility/colours.hpp"
 
 using namespace xstudio;
@@ -3669,7 +3671,8 @@ void TimelineActor::export_otio_as_string(caf::typed_response_promise<std::strin
                 std::any_cast<otio::AnyDictionary>(jany)));
         };
 
-        auto to_composition = [=](const Item &item) mutable {
+        std::string reference_error;
+        auto to_composition = [=, &reference_error](const Item &item) mutable {
             otio::Composition *result = nullptr;
 
             if (item.item_type() == IT_VIDEO_TRACK or item.item_type() == IT_AUDIO_TRACK) {
@@ -3749,6 +3752,15 @@ void TimelineActor::export_otio_as_string(caf::typed_response_promise<std::strin
                             spdlog::warn("{} {}", __PRETTY_FUNCTION__, err.what());
                         }
 
+                        auto effects = nlohmann::json::array();
+                        if (meta.contains("otio_effects")) {
+                            if (meta.at("otio_effects").is_array()) {
+                                effects = std::move(meta.at("otio_effects"));
+                                meta.erase("otio_effects");
+                            } else {
+                                spdlog::warn("Invalid effects list on clip '{}'", citem.name());
+                            }
+                        }
                         meta.update(xstudio_meta, true);
                         deserialize_json_from_string(meta.dump(), &jany, &err);
 
@@ -3764,53 +3776,79 @@ void TimelineActor::export_otio_as_string(caf::typed_response_promise<std::strin
                                     citem.rate().to_fps())),
                             std::any_cast<otio::AnyDictionary>(jany));
 
+                        for (const auto &data : effects) {
+                            otio::ErrorStatus status;
+                            otio::SerializableObject::Retainer<otio::SerializableObject> object(
+                                otio::SerializableObject::from_json_string(data.dump(), &status));
+                            auto *effect = object ? dynamic_cast<otio::Effect *>(&*object) : nullptr;
+                            if (effect && !otio::is_error(status))
+                                clip->effects().emplace_back(effect);
+                            else
+                                spdlog::warn("Unsupported effect on clip '{}': {}", citem.name(),
+                                             data.is_object() ? data.value("OTIO_SCHEMA", nlohmann::json()).dump()
+                                                              : data.type_name());
+                        }
+
                         clip->set_enabled(citem.enabled());
 
                         try {
                             if (citem.actor()) {
                                 caf::scoped_actor sys(system());
 
-                                auto mr = MediaReference();
-                                auto mt = item.item_type() == IT_VIDEO_TRACK ? media::MT_IMAGE
-                                                                             : media::MT_AUDIO;
-
+                                const auto mt = item.item_type() == IT_VIDEO_TRACK
+                                                    ? media::MT_IMAGE : media::MT_AUDIO;
+                                auto source_for = [&](media::MediaType type) {
+                                    return request_receive<UuidActor>(
+                                        *sys, citem.actor(), media::current_media_source_atom_v, type);
+                                };
+                                UuidActor source;
                                 try {
-                                    mr = request_receive<std::pair<Uuid, MediaReference>>(
-                                             *sys,
-                                             citem.actor(),
-                                             media::media_reference_atom_v,
-                                             mt)
-                                             .second;
+                                    source = source_for(mt);
                                 } catch (...) {
-                                    // fallback..
-                                    if (mt == media::MT_AUDIO) {
-                                        mt = media::MT_IMAGE;
-                                        mr = request_receive<std::pair<Uuid, MediaReference>>(
-                                                 *sys,
-                                                 citem.actor(),
-                                                 media::media_reference_atom_v,
-                                                 mt)
-                                                 .second;
-                                    } else {
+                                    if (mt != media::MT_AUDIO)
                                         throw;
+                                    source = source_for(media::MT_IMAGE);
+                                }
+                                const auto mr = request_receive<MediaReference>(
+                                    *sys, source.actor(), media::media_reference_atom_v);
+                                auto name = request_receive<std::string>(
+                                    *sys, source.actor(), name_atom_v);
+                                auto uri = mr.uri();
+                                const auto local_path = uri_to_posix_path(uri, false);
+                                if (uri.scheme() == "file" &&
+                                    local_path.find("/_Volumes/") != std::string::npos) {
+                                    const auto owner = request_receive<UuidActor>(
+                                        *sys, citem.actor(), playlist::get_media_atom_v);
+                                    const auto sources = request_receive<UuidActorVector>(
+                                        *sys, owner.actor(), media::get_media_source_atom_v);
+                                    bool found = false;
+                                    for (const auto &candidate : sources) {
+                                        if (candidate.uuid() == source.uuid())
+                                            continue;
+                                        const auto ref = request_receive<MediaReference>(
+                                            *sys, candidate.actor(), media::media_reference_atom_v);
+                                        const auto shared = uri_to_posix_path(ref.uri(), false);
+                                        if (ref.uri().scheme() != "file" || shared.find("/Volumes/") != 0 ||
+                                            ref.container() != mr.container())
+                                            continue;
+                                        if (!ends_with(local_path, "/_" + shared.substr(1)))
+                                            continue;
+                                        uri = ref.uri();
+                                        name = request_receive<std::string>(
+                                            *sys, candidate.actor(), name_atom_v);
+                                        found = true;
+                                        break;
+                                    }
+                                    if (!found && name == "SSD") {
+                                        reference_error = "Shared source missing for " + citem.name();
+                                        throw std::runtime_error(reference_error);
                                     }
                                 }
 
-                                auto msua = request_receive<UuidActor>(
-                                    *sys,
-                                    citem.actor(),
-                                    media::current_media_source_atom_v,
-                                    mt);
-
-                                auto name = request_receive<std::string>(
-                                    *sys, msua.actor(), name_atom_v);
-
                                 if (mr.container()) {
-
-                                    auto p = to_string(mr.uri());
-                                    if (p.find("http") == std::string::npos) {
-                                        p = "file://" + uri_to_posix_path(mr.uri());
-                                    }
+                                    auto p = uri.scheme() == "file"
+                                                 ? "file://" + uri_to_posix_path(uri, false)
+                                                 : to_string(uri);
                                     auto extref = new otio::ExternalReference(p);
 
                                     if (citem.available_range()) {
@@ -3828,60 +3866,46 @@ void TimelineActor::export_otio_as_string(caf::typed_response_promise<std::strin
                                     extref->set_name(name);
                                     clip->set_media_reference(extref);
                                 } else {
+                                    const auto pattern = uri_to_posix_path(uri, false);
+                                    const auto slash = pattern.find_last_of('/');
+                                    const auto filename = pattern.substr(slash + 1);
+                                    static const std::regex field(R"(\{:(\d*)d\})");
+                                    std::smatch match;
+                                    if (!std::regex_search(filename, match, field))
+                                        throw std::runtime_error("Missing sequence frame field in " + pattern);
 
-                                    auto path = uri_to_posix_path(mr.uri());
-                                    const static std::regex path_re(
-                                        R"(^(.+?\/)([^/]+\.)\{:(\d+)d\}(\..+?)$)");
-                                    std::cmatch m;
-                                    if (std::regex_match(path.c_str(), m, path_re)) {
-                                        auto base   = m[1].str();
-                                        auto prefix = m[2].str();
-                                        auto pad    = std::stoi(m[3].str());
-                                        auto suffix = m[4].str();
-
-                                        // spdlog::warn("base {}", base);
-                                        // spdlog::warn("prefix {}", prefix);
-                                        // spdlog::warn("pad {}", pad);
-                                        // spdlog::warn("sufix {}", suffix);
-
-                                        auto extref = new otio::ImageSequenceReference(
-                                            "file://" + base,
-                                            prefix,
-                                            suffix,
-                                            citem.available_frame_start()->frames(),
-                                            1,
-                                            citem.rate().to_fps(),
-                                            pad);
-                                        extref->set_name(name);
-
-                                        if (citem.available_range()) {
-                                            extref->set_available_range(
-                                                otio::TimeRange(
-                                                    otio::RationalTime::from_frames(
-                                                        citem.available_frame_start()->frames(),
-                                                        citem.rate().to_fps()),
-                                                    otio::RationalTime::from_frames(
-                                                        citem.available_frame_duration()
-                                                            ->frames(),
-                                                        citem.rate().to_fps())));
-                                        }
-                                        clip->set_media_reference(extref);
+                                    const auto first = mr.frame(0);
+                                    if (!first)
+                                        throw std::runtime_error("Missing first frame for " + pattern);
+                                    const auto last = mr.frame(mr.frame_count() - 1);
+                                    if (!last || static_cast<int64_t>(*last) - *first + 1 !=
+                                                     mr.frame_count()) {
+                                        reference_error =
+                                            "Cannot export discontinuous frame numbering for " + citem.name();
+                                        throw std::runtime_error(reference_error);
                                     }
+                                    const auto fps = citem.rate().to_fps();
+                                    const int pad = match[1].length() ? std::stoi(match[1].str()) : 0;
+                                    auto extref = new otio::ImageSequenceReference(
+                                        "file://" + pattern.substr(0, slash + 1),
+                                        match.prefix().str(), match.suffix().str(),
+                                        *first, 1, fps, pad);
+                                    extref->set_name(name);
+                                    clip->set_media_reference(extref);
 
-                                    // ImageSequenceReference(
-                                    //       std::string const&       target_url_base    =
-                                    //       std::string(), std::string const&       name_prefix
-                                    //       = std::string(), std::string const& name_suffix =
-                                    //       std::string(), int                      start_frame
-                                    //       = 1, int                      frame_step         =
-                                    //       1, double                   rate               = 1,
-                                    //       int                      frame_zero_padding = 0,
-                                    //       MissingFramePolicy const missing_frame_policy =
-                                    //           MissingFramePolicy::error,
-                                    //       optional<TimeRange> const&    available_range =
-                                    //       nullopt, AnyDictionary const&          metadata =
-                                    //       AnyDictionary(), optional<Imath::Box2d> const&
-                                    //       available_image_bounds = nullopt);
+                                    const auto start = citem.available_range()
+                                        ? citem.available_frame_start()->frames() : *first;
+                                    const auto duration = citem.available_range()
+                                        ? citem.available_frame_duration()->frames() : mr.frame_count();
+                                    extref->set_available_range(otio::TimeRange(
+                                        otio::RationalTime::from_frames(start, fps),
+                                        otio::RationalTime::from_frames(duration, fps)));
+                                    const auto trim = citem.active_range()
+                                        ? citem.trimmed_frame_start().frames() - *first : 0;
+                                    clip->set_source_range(otio::TimeRange(
+                                        otio::RationalTime::from_frames(start + trim, fps),
+                                        otio::RationalTime::from_frames(
+                                            citem.trimmed_frame_duration().frames(), fps)));
                                 }
                             } else {
                                 spdlog::warn("Missing media actor {}", citem.name());
@@ -3936,6 +3960,9 @@ void TimelineActor::export_otio_as_string(caf::typed_response_promise<std::strin
             else
                 ostack->append_child(to_composition(track));
         }
+
+        if (!reference_error.empty())
+            throw std::runtime_error(reference_error);
 
         const auto result = otimeline->to_json_string(&err, nullptr, 0);
 

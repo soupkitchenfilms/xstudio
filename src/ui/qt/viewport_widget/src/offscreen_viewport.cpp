@@ -944,7 +944,7 @@ void OffscreenViewport::renderViewportUnderQML() {
     quick_win_->endExternalCommands();
 }
 
-bool OffscreenViewport::setupTextureAndFrameBuffer(
+void OffscreenViewport::setupTextureAndFrameBuffer(
     const int width, const int height, const ImageFormat format) {
 
     if (tex_width_ == width && tex_height_ == height && format == vid_out_format_) {
@@ -953,7 +953,7 @@ bool OffscreenViewport::setupTextureAndFrameBuffer(
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texId_, 0);
         glFramebufferTexture2D(
             GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, depth_texId_, 0);
-        return false;
+        return;
     }
 
     GLuint old_tex_id       = texId_;
@@ -1039,8 +1039,6 @@ bool OffscreenViewport::setupTextureAndFrameBuffer(
         glDeleteFramebuffers(1, &old_fbo_id);
         glDeleteTextures(1, &old_depth_tex_id);
     }
-
-    return true;
 }
 
 bool OffscreenViewport::loadQMLOverlays() {
@@ -1129,7 +1127,7 @@ void OffscreenViewport::render(
     xstudio_viewport_->init();
 
     // create the FBO and texture for us to render into
-    const bool updateTarget = setupTextureAndFrameBuffer(w, h, format);
+    setupTextureAndFrameBuffer(w, h, format);
 
     // auto t1 = utility::clock::now();
 
@@ -1171,10 +1169,7 @@ void OffscreenViewport::render(
         glActiveTexture(GL_TEXTURE0);
 
         // now do some set-up for QML engine
-        if (updateTarget) {
-            quick_win_->setRenderTarget(
-                QQuickRenderTarget::fromOpenGLTexture(texId_, QSize(w, h)));
-        }
+        quick_win_->setRenderTarget(QQuickRenderTarget::fromOpenGLTexture(texId_, QSize(w, h)));
 
         root_qml_overlays_item_->setWidth(w);
         root_qml_overlays_item_->setHeight(h);

@@ -227,7 +227,7 @@ class StandardPlugin : public caf::event_based_actor, public module::Module {
 
     /* Call this function to update the annotation data attached to the
     given bookmark */
-    void update_bookmark_annotation(
+    bool update_bookmark_annotation(
         const utility::Uuid bookmark_id,
         bookmark::AnnotationBasePtr annotation_data,
         const bool annotation_is_empty);

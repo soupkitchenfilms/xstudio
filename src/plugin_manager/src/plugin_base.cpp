@@ -699,7 +699,7 @@ AnnotationBasePtr StandardPlugin::get_bookmark_annotation(const utility::Uuid &b
     return result;
 }
 
-void StandardPlugin::update_bookmark_annotation(
+bool StandardPlugin::update_bookmark_annotation(
     const utility::Uuid bookmark_id,
     AnnotationBasePtr annotation_data,
     const bool annotation_is_empty) {
@@ -710,8 +710,10 @@ void StandardPlugin::update_bookmark_annotation(
             *sys, bookmark_manager_, bookmark::get_bookmark_atom_v, bookmark_id);
         std::ignore = utility::request_receive<bool>(
             *sys, uuid_actor.actor(), bookmark::add_annotation_atom_v, annotation_data);
+        return true; // An unchanged annotation is also saved.
     } catch (std::exception &e) {
         spdlog::warn("{} {}", __PRETTY_FUNCTION__, e.what());
+        return false;
     }
 
     /*mail(bookmark::get_bookmark_atom_v, bookmark_id)

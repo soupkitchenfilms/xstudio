@@ -141,7 +141,7 @@ namespace qt {
             const std::string &ext,
             const bool has_alpha = false);
 
-        bool setupTextureAndFrameBuffer(
+        void setupTextureAndFrameBuffer(
             const int width, const int height, const viewport::ImageFormat format);
 
         void make_conversion_lut();

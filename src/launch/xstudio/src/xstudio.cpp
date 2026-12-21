@@ -181,7 +181,7 @@ void xstudioQtMessageHandler(
     }
 }
 
-#ifdef __apple__
+#ifdef __APPLE__
 class MacApplication : public QApplication {
 public:
     MacApplication(int &argc, char **argv) : QApplication(argc, argv),
@@ -327,7 +327,7 @@ int execute_xstudio_ui(
         qInstallMessageHandler(xstudioQtMessageHandler);
     }
 
-#ifdef __apple__
+#ifdef __APPLE__
     MacApplication app(argc, argv);
 #else
     QApplication app(argc, argv);
@@ -577,7 +577,8 @@ void LoaderActor::send_media(
     }
 
     if (not files.empty()) {
-        auto file_items = uri_from_file_list(files);
+        auto file_items = files.size() == 1 ? scan_posix_path(files.front())
+                                            : uri_from_file_list(files);
         uri_fl.insert(uri_fl.end(), file_items.begin(), file_items.end());
     }
 

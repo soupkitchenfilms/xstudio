@@ -512,7 +512,7 @@ void ViewportFrameQueueActor::append_overlays_data(
                     // here we set the layout transform matrix on the
                     // image buffers, if available
                     for (int i = 0; i < rr->num_onscreen_images(); ++i) {
-                        if (i <= (int)layout_data->image_transforms_.size()) {
+                        if (static_cast<size_t>(i) < layout_data->image_transforms_.size()) {
                             media_reader::ImageBufPtr &im = rr->onscreen_image_m(i);
                             im.set_layout_transform(layout_data->image_transforms_[i]);
                         }

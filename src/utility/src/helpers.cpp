@@ -12,6 +12,7 @@
 #include <set>
 #include <climits>
 
+#include <charconv>
 #include <fmt/format.h>
 
 #include <openssl/evp.h>
@@ -694,31 +695,40 @@ expand_frame_to_sequence(const fs::path &p, const std::string &path) {
     using namespace xstudio::utility;
     std::vector<std::pair<caf::uri, FrameList>> items;
     try {
+        const auto absolute = fs::absolute(p);
+        const auto selected = absolute.lexically_normal().string();
         std::vector<std::string> files;
-        for (const auto &entry : fs::directory_iterator(p.parent_path())) {
-            if (fs::is_regular_file(entry))
-                files.push_back(entry.path());
+        for (const auto &entry : fs::directory_iterator(absolute.parent_path())) {
+            std::error_code ec;
+            if (entry.is_regular_file(ec))
+                files.push_back(entry.path().string());
         }
-        for (auto &item : uri_from_file_list(files)) {
+        for (const auto &item : uri_from_file_list(files)) {
             if (item.second.empty())
                 continue;
-            // pattern looks like /dir/name.{:04d}.ext — match by affixes
-            const auto pat = uri_to_posix_path(item.first);
-            const auto b   = pat.find("{:0");
-            const auto e   = pat.find("d}", b);
-            if (b == std::string::npos or e == std::string::npos)
+            const auto pattern = uri_to_posix_path(item.first);
+            const auto begin = pattern.rfind("{:");
+            const auto end = pattern.find("d}", begin);
+            if (begin == std::string::npos || end == std::string::npos)
                 continue;
-            const auto prefix = pat.substr(0, b);
-            const auto suffix = pat.substr(e + 2);
-            if (path.size() <= prefix.size() + suffix.size() or
-                path.compare(0, prefix.size(), prefix) != 0 or
-                path.compare(path.size() - suffix.size(), suffix.size(), suffix) != 0)
+            const auto suffix = pattern.substr(end + 2);
+            if (selected.size() <= begin + suffix.size() ||
+                selected.compare(0, begin, pattern, 0, begin) != 0 ||
+                selected.compare(selected.size() - suffix.size(), suffix.size(), suffix) != 0)
                 continue;
-            const auto frame_str =
-                path.substr(prefix.size(), path.size() - prefix.size() - suffix.size());
-            if (not frame_str.empty() and
-                std::all_of(frame_str.begin(), frame_str.end(), ::isdigit)) {
-                items.emplace_back(item);
+            const auto digits = selected.substr(begin, selected.size() - begin - suffix.size());
+            int frame;
+            const auto parsed = std::from_chars(digits.data(), digits.data() + digits.size(), frame);
+            if (parsed.ec != std::errc() || parsed.ptr != digits.data() + digits.size())
+                continue;
+            const auto &groups = item.second.frame_groups();
+            const bool member = std::any_of(
+                groups.begin(), groups.end(), [frame](const FrameGroup &group) {
+                    return frame >= group.start() && frame <= group.end() &&
+                           (static_cast<int64_t>(frame) - group.start()) % group.step() == 0;
+                });
+            if (member && fmt::format(fmt::runtime(pattern), frame) == selected) {
+                items.push_back(item);
                 break;
             }
         }

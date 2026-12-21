@@ -26,6 +26,10 @@ using namespace xstudio::ui::viewport;
 
 namespace fs = std::filesystem;
 
+namespace {
+struct AnnotationSaveFailed {};
+}
+
 AnnotationsCore::AnnotationsCore(
     caf::actor_config &cfg, const utility::JsonStore &init_settings)
     : plugin::StandardPlugin(cfg, fmt::format("AnnotationsCore"), init_settings) {
@@ -88,14 +92,22 @@ caf::message_handler AnnotationsCore::message_handler_extensions() {
             // bookmark
             while (bookmark_update_queue_.size()) {
                 auto live_edit_data = *bookmark_update_queue_.begin();
-                push_live_edit_to_bookmark(live_edit_data);
+                try {
+                    push_live_edit_to_bookmark(live_edit_data);
+                } catch (const AnnotationSaveFailed &) {
+                    // Retry on the next edit for this user.
+                }
                 bookmark_update_queue_.erase(bookmark_update_queue_.begin());
             }
         },
         [=](utility::event_atom,
             ui::viewport::annotation_atom,
             const utility::JsonStore &data) {
-            receive_annotation_data(data);
+            try {
+                receive_annotation_data(data);
+            } catch (const AnnotationSaveFailed &) {
+                return;
+            }
 
             if (draw_events_event_group_) {
                 // use anon_mail here, so the event 'source' is draw_events_event_group_ and not
@@ -195,6 +207,11 @@ void AnnotationsCore::receive_annotation_data(const utility::JsonStore &d) {
     const std::string viewport_name = payload.is_null() ? "" : payload.value("viewport", "");
 
     auto &user_edit_data = live_edit_data(user_id);
+    if (!user_edit_data->pending_bookmark_id.is_null() || user_edit_data->pending_annotation) {
+        if (event == "PaintPoint" || event == "PaintEnd")
+            throw AnnotationSaveFailed{};
+        push_live_edit_to_bookmark(user_edit_data);
+    }
     if (viewport_name != "") {
         user_edit_data->viewport_name = viewport_name;
     }
@@ -1246,6 +1263,7 @@ void AnnotationsCore::images_going_on_screen(
         // they are viewport overlays unrelated to the annotated image, and
         // must outlive frame changes until fully faded.
         if (p->second->viewport_name == viewport_name &&
+            p->second->pending_bookmark_id.is_null() && !p->second->pending_annotation &&
             !p->second->live_laser_stroke &&
             p->second->laser_strokes.empty()) {
             bool still_on_screen = false;
@@ -1648,7 +1666,7 @@ void AnnotationsCore::broadcast_committed_annotation(
     }
 }
 
-void AnnotationsCore::make_bookmark_for_annotations(
+bool AnnotationsCore::make_bookmark_for_annotations(
     const media::AVFrameID &frame_id, const utility::Uuid &bm_id) {
 
     bookmark::BookmarkDetail detail;
@@ -1685,10 +1703,10 @@ void AnnotationsCore::make_bookmark_for_annotations(
     const auto made = create_bookmark_on_frame(frame_id, note_name, detail, false);
     if (made.is_null()) {
         spdlog::warn(
-            "AnnotationsCore: failed to create bookmark {} for annotation — "
-            "strokes on this frame will NOT be saved",
-            to_string(bm_id));
+            "Could not create annotation bookmark {}", to_string(bm_id));
+        return false;
     }
+    return true;
 }
 
 namespace xstudio::ui::viewport {
@@ -1701,8 +1719,12 @@ class CreateBookmark : public UndoableAction {
         : frameid_(frameid), plugin_(plugin), bm_id_(bm_id) {}
 
     bool redo(Annotation **annotation) override {
-        plugin_->make_bookmark_for_annotations(frameid_, bm_id_);
-        *annotation = new Annotation();
+        if (!plugin_->make_bookmark_for_annotations(frameid_, bm_id_))
+            return false;
+        if (*annotation)
+            (*annotation)->canvas().clear();
+        else
+            *annotation = new Annotation();
         return true;
     }
 
@@ -1742,10 +1764,10 @@ class ClearAnnotation : public UndoableAction {
     }
 
     bool undo(Annotation **annotation) override {
+        if (bookmark_is_empty_ && !plugin_->make_bookmark_for_annotations(frameid_, bm_id_))
+            return false;
         if (!(*annotation))
             (*annotation) = new Annotation();
-        if (bookmark_is_empty_)
-            plugin_->make_bookmark_for_annotations(frameid_, bm_id_);
         (*annotation)->canvas() = canvas_;
         return true;
     }
@@ -1816,7 +1838,22 @@ void AnnotationsCore::clear_annotation(LiveEditData &user_edit_data) {
     }
 }
 
+void AnnotationsCore::save_pending_annotation(LiveEditData &user_edit_data) {
+    const auto id = user_edit_data->edited_bookmark_id;
+    if (!update_bookmark_annotation(id, user_edit_data->pending_annotation, false))
+        throw AnnotationSaveFailed{};
+    broadcast_committed_annotation(
+        user_edit_data->pending_annotation, id, user_edit_data->annotated_image);
+    user_edit_data->pending_annotation.reset();
+}
+
 void AnnotationsCore::push_live_edit_to_bookmark(LiveEditData &user_edit_data) {
+    if (user_edit_data->pending_annotation) {
+        save_pending_annotation(user_edit_data);
+        return;
+    }
+    if (!user_edit_data->live_stroke && !user_edit_data->live_caption)
+        return;
 
     // if there is no image (e.g. 'laser' draw mode) then we can't push the
     // stroke onto a bookmark
@@ -1833,15 +1870,22 @@ void AnnotationsCore::push_live_edit_to_bookmark(LiveEditData &user_edit_data) {
     // a suitable bookmark to append our annotations onto
     if (user_edit_data->edited_bookmark_id.is_null()) {
 
-        user_edit_data->edited_bookmark_id = next_bookmark_uuid_;
-        next_bookmark_uuid_                = utility::Uuid::generate();
+        if (user_edit_data->pending_bookmark_id.is_null()) {
+            user_edit_data->pending_bookmark_id = next_bookmark_uuid_;
+            next_bookmark_uuid_ = utility::Uuid::generate();
+        }
+        user_edit_data->edited_bookmark_id = user_edit_data->pending_bookmark_id;
         Annotation dummy;
-        undoable_action<CreateBookmark>(
-            user_edit_data,
-            &dummy,
-            user_edit_data->annotated_image.frame_id(),
-            this,
-            user_edit_data->edited_bookmark_id);
+        if (!undoable_action<CreateBookmark>(
+                user_edit_data,
+                &dummy,
+                user_edit_data->annotated_image.frame_id(),
+                this,
+                user_edit_data->edited_bookmark_id)) {
+            user_edit_data->edited_bookmark_id = utility::Uuid();
+            throw AnnotationSaveFailed{};
+        }
+        user_edit_data->pending_bookmark_id = utility::Uuid();
         concat = true;
     }
 
@@ -1868,17 +1912,6 @@ void AnnotationsCore::push_live_edit_to_bookmark(LiveEditData &user_edit_data) {
         user_edit_data->skip_render_caption_id = user_edit_data->live_caption->hash();
     }
 
-    AnnotationBasePtr anno_ptr(mod_annotation);
-    update_bookmark_annotation(user_edit_data->edited_bookmark_id, anno_ptr, false);
-
-    // Post-mutation snapshot for the sync/web clients: anno_ptr holds the
-    // annotation WITH the just-committed stroke/caption, regardless of the
-    // queued bookmark write above. This is the message that lets a web client
-    // retire its local prediction copy of the stroke (read-your-writes).
-    broadcast_committed_annotation(
-        anno_ptr, user_edit_data->edited_bookmark_id, user_edit_data->annotated_image);
-
-    // user_edit_data->live_canvas->full_clear();
     if (concat) {
         // really awkward! We've just made a new bookmark. This will be 'broadcast'
         // by the bookmark manager, the change is picked up by the playhead(s) and
@@ -1894,6 +1927,8 @@ void AnnotationsCore::push_live_edit_to_bookmark(LiveEditData &user_edit_data) {
         user_edit_data->fresh_bookmark_id       = user_edit_data->edited_bookmark_id;
         user_edit_data->fresh_bookmark_frame_id = user_edit_data->annotated_image.frame_id();
     }
+    user_edit_data->pending_annotation.reset(mod_annotation);
+    save_pending_annotation(user_edit_data);
 }
 
 void AnnotationsCore::start_cursor_blink() {
