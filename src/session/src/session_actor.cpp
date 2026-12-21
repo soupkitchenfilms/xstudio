@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
+#include <cerrno>
+#include <cstdio>
 #include <filesystem>
 
 #include <caf/policy/select_all.hpp>
@@ -20,6 +22,7 @@
 #include "xstudio/playhead/playhead_actor.hpp"
 #include "xstudio/playlist/playlist_actor.hpp"
 #include "xstudio/session/session_actor.hpp"
+#include "xstudio/utility/caf_helpers.hpp"
 #include "xstudio/utility/helpers.hpp"
 #include "xstudio/utility/logging.hpp"
 #include "xstudio/thumbnail/thumbnail.hpp"
@@ -36,6 +39,63 @@ namespace fs = std::filesystem;
 
 namespace {
 
+// Return false if another writer has already published a new target.
+bool write_session_file(const fs::path &path, const std::string &data, bool overwrite) {
+    const auto temp = path.parent_path() / (".xstudio-" + to_string(Uuid::generate()));
+    if (!fs::create_directory(temp))
+        throw std::runtime_error("Could not reserve a temporary directory");
+
+    auto cleanup = utility::make_scope_guard([&temp] {
+        std::error_code ec;
+        fs::remove_all(temp, ec);
+        if (ec)
+            spdlog::warn("Could not remove {}: {}", temp.string(), ec.message());
+    });
+
+    const auto file = temp / "session";
+    std::ofstream out;
+    out.exceptions(std::ios::failbit | std::ios::badbit);
+    out.open(file, std::ios::binary);
+    if (to_lower(path_to_string(path.extension())) == ".xsz") {
+        zstr::ostream compressed(out);
+        compressed << data << '\n' << std::flush;
+    } else {
+        out << data << '\n';
+    }
+    out.close();
+
+    if (overwrite) {
+        fs::rename(file, path);
+    } else {
+        std::error_code ec;
+        fs::create_hard_link(file, path, ec);
+        if (ec == std::errc::file_exists) {
+            // A retried NFS link() can report our own link as existing.
+            std::error_code same_ec;
+            return fs::equivalent(file, path, same_ec);
+        }
+        if (ec == std::errc::not_supported || ec == std::errc::operation_not_supported ||
+            ec == std::errc::operation_not_permitted ||
+            ec == std::errc::function_not_supported || ec == std::errc::too_many_links) {
+            // No hard links here (SMB, FAT, exFAT): claim the name, then replace it.
+            errno = 0;
+            auto *claim = std::fopen(path_to_string(path).c_str(), "wx");
+            if (!claim) {
+                const auto claim_ec = std::error_code(errno, std::generic_category());
+                if (claim_ec == std::errc::file_exists)
+                    return false;
+                throw fs::filesystem_error("Could not publish session", path, claim_ec);
+            }
+            std::fclose(claim);
+            fs::rename(file, path);
+            return true;
+        }
+        if (ec)
+            throw fs::filesystem_error("Could not publish session", path, ec);
+    }
+    return true;
+}
+
 class SessionIOActor : public caf::event_based_actor {
   public:
     SessionIOActor(caf::actor_config &cfg) : caf::event_based_actor(cfg) {}
@@ -47,76 +107,34 @@ class SessionIOActor : public caf::event_based_actor {
                 const JsonStore &js,
                 const caf::uri &path,
                 const bool update_path,
-                const size_t hash) -> caf::result<size_t> {
+                const size_t hash,
+                const bool overwrite) -> caf::result<size_t> {
                 size_t new_hash = 0;
 
                 try {
                     auto data = js.dump(2);
 
-                    auto resolve_link = false;
-                    new_hash          = std::hash<std::string>{}(data);
+                    new_hash = std::hash<std::string>{}(data);
 
                     // no change in hash, so skip save (autosave)
-                    if (new_hash == hash) {
+                    if (hash && new_hash == hash) {
                         return new_hash;
                     }
 
                     // fix something ?
                     auto ppath = utility::posix_path_to_uri(utility::uri_to_posix_path(path));
 
-                    // try and save, we are already looking at this file
-                    if (update_path) {
-                        // same path as session, are we allowed ?
-                        resolve_link = true;
-                    }
-
                     auto save_path = uri_to_posix_path(ppath);
-                    if (resolve_link && fs::exists(save_path) && fs::is_symlink(save_path))
+                    if (overwrite && update_path && fs::exists(save_path) &&
+                        fs::is_symlink(save_path))
 #ifdef _WIN32
                         save_path = fs::canonical(save_path).string();
 #else
                         save_path = fs::canonical(save_path);
 #endif
 
-
-                    // compress data.
-                    if (to_lower(path_to_string(fs::path(save_path).extension())) == ".xsz") {
-                        zstr::ofstream o(save_path + ".tmp");
-                        try {
-                            o.exceptions(std::ifstream::failbit | std::ifstream::badbit);
-                            // if(not o.is_open())
-                            //     throw std::runtime_error();
-                            o << std::setw(4) << data << std::endl;
-                            o.close();
-                        } catch (const std::exception &) {
-                            // remove failed file
-                            if (o.is_open()) {
-                                o.close();
-                                fs::remove(save_path + ".tmp");
-                            }
-                            throw std::runtime_error("Failed to open file");
-                        }
-                    } else {
-                        // this maybe a symlink in which case we should resolve it.
-                        std::ofstream o(save_path + ".tmp");
-                        try {
-                            o.exceptions(std::ifstream::failbit | std::ifstream::badbit);
-                            // if(not o.is_open())
-                            //     throw std::runtime_error();
-                            o << std::setw(4) << data << std::endl;
-                            o.close();
-                        } catch (const std::exception &) {
-                            // remove failed file
-                            if (o.is_open()) {
-                                o.close();
-                                fs::remove(save_path + ".tmp");
-                            }
-                            throw std::runtime_error("Failed to open file");
-                        }
-                    }
-
-                    // rename tmp to final name
-                    fs::rename(save_path + ".tmp", save_path);
+                    if (!write_session_file(save_path, data, overwrite))
+                        return make_error(xstudio_error::file_exists);
 
                     const std::string t = utility::to_string(utility::sysclock::now());
                     spdlog::info("Session saved as {} at {}", save_path, t);
@@ -949,11 +967,21 @@ caf::message_handler SessionActor::message_handler() {
                 .delegate(actor_cast<caf::actor>(this));
         },
 
+        [=](global_store::save_atom atom,
+            const caf::uri &path,
+            const std::vector<utility::Uuid> &containers,
+            const size_t hash,
+            const bool update_path) {
+            return mail(atom, path, containers, hash, update_path, true)
+                .delegate(actor_cast<caf::actor>(this));
+        },
+
         [=](global_store::save_atom,
             const caf::uri &path,
             const std::vector<utility::Uuid> &containers,
             const size_t hash,
-            const bool update_path) -> result<size_t> {
+            const bool update_path,
+            const bool overwrite) -> result<size_t> {
             if (path.path().empty())
                 return make_error(xstudio_error::error, "Save path invalid.");
 
@@ -963,7 +991,7 @@ caf::message_handler SessionActor::message_handler() {
                     .request(actor_cast<caf::actor>(this), std::chrono::seconds(60))
                     .then(
                         [=](const utility::JsonStore &js) mutable {
-                            mail(save_atom_v, js, path, update_path, hash)
+                            mail(save_atom_v, js, path, update_path, hash, overwrite)
                                 .request(ioactor_, infinite)
                                 .then(
                                     [=](size_t r) mutable {
@@ -999,7 +1027,7 @@ caf::message_handler SessionActor::message_handler() {
                     .request(actor_cast<caf::actor>(this), std::chrono::seconds(60))
                     .then(
                         [=](const utility::JsonStore &js) mutable {
-                            rp.delegate(ioactor_, save_atom_v, js, path, false, hash);
+                            rp.delegate(ioactor_, save_atom_v, js, path, false, hash, overwrite);
                             // save_json_to(rp, js, path, false, hash);
                         },
                         [=](error &err) mutable { rp.deliver(std::move(err)); });
@@ -1901,6 +1929,13 @@ caf::message_handler SessionActor::message_handler() {
                 // clone and serialise only selected containers.
                 // find actor uuid from container uuids.
                 std::vector<caf::actor> clients;
+                for (const auto &id : containers) {
+                    const auto node = base_.containers().copy(id);
+                    if (!node || (node->value().type() == "Playlist" &&
+                                  !playlists_.count(node->value().uuid())))
+                        return make_error(
+                            xstudio_error::error, "Selected playlist no longer exists");
+                }
                 auto new_session = Session(base_);
                 auto selection   = base_.containers().intersect(containers);
                 if (selection)
@@ -1910,7 +1945,7 @@ caf::message_handler SessionActor::message_handler() {
                         PlaylistTree(base_.containers().name(), base_.containers().type()));
 
                 // pickup remaining playlists.
-                for (const auto &i : new_session.containers().children_uuid()) {
+                for (const auto &i : new_session.containers().children_uuid(true)) {
                     if (playlists_.count(i))
                         clients.push_back(playlists_[i]);
                 }

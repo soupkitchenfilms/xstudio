@@ -4,7 +4,7 @@
 #include "caf/all.hpp"
 
 namespace xstudio {
-enum class xstudio_error : uint8_t { error = 1, authentication_error };
+enum class xstudio_error : uint8_t { error = 1, authentication_error, file_exists };
 
 inline std::string to_string(xstudio_error x) {
     switch (x) {
@@ -12,6 +12,8 @@ inline std::string to_string(xstudio_error x) {
         return "error";
     case xstudio_error::authentication_error:
         return "authentication_error";
+    case xstudio_error::file_exists:
+        return "file_exists";
     default:
         return "-unknown-error-";
     }
@@ -24,6 +26,9 @@ inline bool from_string(std::string_view in, xstudio_error &out) {
     } else if (in == "authentication_error") {
         out = xstudio_error::authentication_error;
         return true;
+    } else if (in == "file_exists") {
+        out = xstudio_error::file_exists;
+        return true;
     } else {
         return false;
     }
@@ -35,6 +40,9 @@ inline bool from_integer(uint8_t in, xstudio_error &out) {
         return true;
     } else if (in == 2) {
         out = xstudio_error::authentication_error;
+        return true;
+    } else if (in == 3) {
+        out = xstudio_error::file_exists;
         return true;
     } else {
         return false;

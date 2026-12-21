@@ -13,6 +13,23 @@ using namespace xstudio;
 using namespace xstudio::utility;
 using namespace xstudio::timeline;
 
+namespace {
+// A zero-length range tests whether an insertion would split a locked item.
+bool touches_locked_item(const Item &track, int frame, int duration) {
+    if (track.locked())
+        return true;
+
+    int64_t start = track.trimmed_frame_start().frames();
+    for (const auto &item : track) {
+        const auto end = start + item.trimmed_frame_duration().frames();
+        if (item.locked() && frame < end && start < int64_t(frame) + duration)
+            return true;
+        start = end;
+    }
+    return false;
+}
+} // namespace
+
 caf::actor TrackActor::deserialise(const JsonStore &value, const bool replace_item) {
     auto key   = Uuid(value.at("base").at("item").at("uuid"));
     auto actor = caf::actor();
@@ -1056,6 +1073,9 @@ void TrackActor::remove_items_at_frame(
     const bool add_gap,
     const bool collapse_gaps) {
 
+    if (touches_locked_item(base_.item(), frame, duration))
+        return rp.deliver(make_error(xstudio_error::error, "Range contains a locked item"));
+
     auto in_point = base_.item().item_at_frame(frame);
 
     // spdlog::warn("{}",base_.item().size());
@@ -1354,6 +1374,10 @@ void TrackActor::move_items_at_frame(
     auto add_gap          = add_gap_;
     auto replace_with_gap = replace_with_gap_;
 
+    if (touches_locked_item(base_.item(), frame, duration) ||
+        touches_locked_item(base_.item(), dest_frame, insert ? 0 : duration))
+        return rp.deliver(make_error(xstudio_error::error, "Range contains a locked item"));
+
     auto overwrite_self_start = dest_frame > frame and dest_frame < frame + duration;
     auto overwrite_self_end =
         dest_frame + duration > frame and dest_frame + duration < frame + duration;
@@ -1362,6 +1386,12 @@ void TrackActor::move_items_at_frame(
     if (frame_ == dest_frame_) {
         return rp.deliver(make_error(xstudio_error::error, "Invalid start frame"));
     }
+
+    // The overlap handling below overwrites the displaced frames, which an
+    // insert must keep.
+    if (insert_ and (overwrite_self_start or overwrite_self_end))
+        return rp.deliver(
+            make_error(xstudio_error::error, "Insert destination overlaps the moved range"));
 
     if (overwrite_self_end) {
         // invert logic..
@@ -1499,6 +1529,8 @@ void TrackActor::move_items_at_frame(
                 // move to frame should insert gap, but we might need to split..
                 // either split or inject end..
                 // dest might be off end of track which is still valid..
+                const auto track_end = base_.item().trimmed_frame_start().frames() +
+                                       base_.item().trimmed_frame_duration().frames();
                 auto dest = base_.item().item_at_frame(dest_frame);
 
                 // if (dest)
@@ -1532,12 +1564,9 @@ void TrackActor::move_items_at_frame(
                                     replace_with_gap);
                             },
                             [=](error &err) mutable { rp.deliver(std::move(err)); });
-                } else if (
-                    not dest and base_.item().trimmed_frame_duration().frames() != dest_frame) {
+                } else if (not dest and dest_frame > track_end) {
                     // check for off end as we'll need gap..
-                    auto track_end = base_.item().trimmed_frame_start().frames() +
-                                     base_.item().trimmed_frame_duration().frames() - 1;
-                    auto filler    = dest_frame - track_end - 1;
+                    auto filler = dest_frame - track_end;
                     auto gap_uuid  = Uuid::generate();
                     auto gap_actor = spawn<GapActor>(
                         "Gap", FrameRateDuration(filler, base_.item().rate()), gap_uuid);
@@ -1564,9 +1593,7 @@ void TrackActor::move_items_at_frame(
                             [=](error &err) mutable { rp.deliver(std::move(err)); });
                 } else {
                     // finally ready..
-                    if (insert or
-                        (not dest and
-                         base_.item().trimmed_frame_duration().frames() == dest_frame)) {
+                    if (insert or (not dest and track_end == dest_frame)) {
 
                         auto index     = std::distance(base_.item().cbegin(), start->first);
                         auto end_index = end ? std::distance(base_.item().cbegin(), end->first)
@@ -1717,7 +1744,8 @@ JsonStore TrackActor::merge_gaps() {
     scoped_actor sys{system()};
 
     // purge trailing gaps also handles track of gap
-    while (not base_.item().empty() and base_.item().back().item_type() == IT_GAP) {
+    while (not base_.item().empty() and base_.item().back().item_type() == IT_GAP and
+           not base_.item().back().locked()) {
         // prune gaps off end of track.
         // spdlog::warn("ERASE TRAILING GAP {}", base_.item().size() - 1);
 
@@ -1798,7 +1826,7 @@ JsonStore TrackActor::merge_gaps() {
     for (; index >= 0; index--) {
         auto it = std::next(base_.item().begin(), index);
 
-        if (it->item_type() == IT_GAP) {
+        if (it->item_type() == IT_GAP and not it->locked()) {
             if (not gap_count)
                 gap_duration = it->trimmed_frame_duration();
             else

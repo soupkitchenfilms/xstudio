@@ -29,10 +29,11 @@ XsGradientRectangle {
 	property int availableDuration: 1
 	property string name
 	property int dragValue: 0
+	property bool hasFlag: false
 	property color primaryColor: defaultClip
 	// Flagged clips keep their TRUE flag colour (Kitsu status colours must
 	// match the Kitsu UI); only unflagged clips get the stock muted blend.
-	property var realColor: Qt.colorEqual(primaryColor, defaultClip) ? Qt.tint(timelineBackground, helpers.saturate(helpers.alphate(primaryColor, 0.3), 0.3)) : primaryColor
+	property var realColor: hasFlag ? primaryColor : Qt.tint(timelineBackground, helpers.saturate(helpers.alphate(primaryColor, 0.3), 0.3))
     property bool isMoving: false
     property bool isCopying: false
     property color mediaFlagColour: "transparent"

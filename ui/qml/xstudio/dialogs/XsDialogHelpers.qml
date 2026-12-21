@@ -135,10 +135,14 @@ Item {
         nameFilters,
         selectExisting,
         selectMultiple,
-        chaser) {
+        chaser,
+        confirmOverwriteInCallback=false) {
 
         const useWidgetSaveDialog = !selectExisting && Qt.platform.os === "linux"
         file_dlg_loader.sourceComponent = useWidgetSaveDialog ? widgetSaveDialog : fileDialog
+        if (confirmOverwriteInCallback)
+            file_dlg_loader.item.options |= useWidgetSaveDialog
+                ? Platform.FileDialog.DontConfirmOverwrite : FileDialog.DontConfirmOverwrite
         file_dlg_loader.item.resultSignal.connect(resultCallback)
         file_dlg_loader.item.currentFolder = folder
         file_dlg_loader.item.title = title
@@ -268,8 +272,15 @@ Item {
             property var choices: []
             width: 400
             height: 200
-            signal response(variant p, variant chaser)
+            property var callback
             property var chaser
+
+            function finish(choice) {
+                const respond = callback
+                const next = chaser
+                visible = false
+                if (respond) respond(choice, next)
+            }
 
             ColumnLayout {
 
@@ -278,14 +289,8 @@ Item {
                 spacing: 20
 
                 focus: true
-                Keys.onReturnPressed: {
-                    popup.visible = false
-                    popup.response(popup.choices[popup.choices.length-1], popup.chaser)
-                }
-                Keys.onEscapePressed: {
-                    popup.visible = false
-                    popup.response(popup.choices[0], popup.chaser)
-                }
+                Keys.onReturnPressed: popup.finish(popup.choices[popup.choices.length-1])
+                Keys.onEscapePressed: popup.finish(popup.choices[0])
 
                 XsTextEdit {
                     Layout.fillWidth: true
@@ -307,16 +312,13 @@ Item {
                         XsSimpleButton {
                             text: popup.choices[index]
                             Layout.alignment: Qt.AlignRight
-                            onClicked: {
-                                popup.response(popup.choices[index], popup.chaser)
-                                popup.visible = false
-                            }
+                            onClicked: popup.finish(popup.choices[index])
                         }
                     }
                 }
             }
             onVisibleChanged: {
-                if (!visible) {
+                if (!visible && loader.item === popup) {
                     loader.sourceComponent = undefined
                 }
             }
@@ -335,7 +337,8 @@ Item {
         loader.item.body = body
         loader.item.choices = choices
         loader.item.chaser = chaserFunc
-        showDialog(callback)
+        loader.item.callback = callback
+        showDialog(undefined)
     }
 
 

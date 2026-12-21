@@ -523,86 +523,71 @@ void SessionModel::setSessionActorAddr(const QString &addr) {
     }
 }
 
-QFuture<QString> SessionModel::saveFuture(const QUrl &path, const QModelIndexList &selection) {
-    return QtConcurrent::run([=]() {
-        QString result;
+QFuture<QString> SessionModel::saveFuture(
+    const QUrl &path, const QModelIndexList &selection, bool overwrite) {
+    if (selection.empty())
+        return writeSessionFuture(path, {}, overwrite);
+
+    QList<QUuid> ids;
+    for (const auto &index : selection)
+        ids.push_back(getPlaylistIndex(index).data(containerUuidRole).toUuid());
+    return saveSelectionFuture(path, sessionActorAddr(), ids, overwrite);
+}
+
+QFuture<QString> SessionModel::saveSelectionFuture(
+    const QUrl &path, const QString &session, const QList<QUuid> &ids, bool overwrite) {
+    if (ids.empty() || session.isEmpty() || session != sessionActorAddr())
+        return QtFuture::makeReadyFuture(QString("The export selection is no longer valid."));
+
+    UuidVector playlists;
+    for (const auto &id : ids) {
+        if (id.isNull())
+            return QtFuture::makeReadyFuture(QString("The selected playlist is invalid."));
+        playlists.push_back(UuidFromQUuid(id));
+    }
+    return writeSessionFuture(path, playlists, overwrite);
+}
+
+QFuture<QString> SessionModel::writeSessionFuture(
+    const QUrl &path, const UuidVector &playlists, bool overwrite) {
+    const auto session = session_actor_;
+    const auto changed = last_changed_;
+    const auto failed  = QString("%1 to %2 failed!\n")
+                            .arg(QString(playlists.empty() ? "Session save" : "Selected session save"))
+                            .arg(path.path());
+    const auto readable = [](const std::string &what) {
+        return QStringFromStd(std::regex_replace(
+            what, std::regex(R"foo(.*caf::sec::runtime_error\("([^"]+)"\).*)foo"), "$1"));
+    };
+    return QtConcurrent::run([=, this]() -> QString {
         try {
             scoped_actor sys{system()};
-            UuidVector playlists;
-
-            for (const auto &i : selection) {
-                if (i.data(typeRole) == "Playlist")
-                    playlists.emplace_back(UuidFromQUuid(i.data(containerUuidRole).toUuid()));
-                else {
-                    auto tmp = getPlaylistIndex(i);
-                    if (tmp.isValid())
-                        playlists.emplace_back(
-                            UuidFromQUuid(tmp.data(containerUuidRole).toUuid()));
-                }
-            }
-
-            if (playlists.empty()) {
-                try {
-                    if (request_receive_wait<size_t>(
-                            *sys,
-                            session_actor_,
-                            std::chrono::seconds(60),
-                            global_store::save_atom_v,
-                            UriFromQUrl(path))) {
+            const auto hash = request_receive_wait<size_t>(
+                *sys,
+                session,
+                std::chrono::seconds(60),
+                global_store::save_atom_v,
+                UriFromQUrl(path),
+                playlists,
+                size_t(0),
+                playlists.empty(),
+                overwrite);
+            if (hash && playlists.empty()) {
+                QMetaObject::invokeMethod(this, [=, this]() {
+                    if (session_actor_ == session && last_changed_ == changed)
                         setModified(false);
-                        // setPath(path);
-                    }
-                } catch (std::exception &err) {
-                    std::string error =
-                        "Session save to " + StdFromQString(path.path()) + " failed!\n";
-
-                    if (std::string(err.what()) == "caf::sec::request_timeout") {
-                        error += "Backend did not return session data within timeout.";
-                    } else {
-                        auto errstr = std::string(err.what());
-                        errstr      = std::regex_replace(
-                            errstr,
-                            std::regex(R"foo(.*caf::sec::runtime_error\("([^"]+)"\).*)foo"),
-                            "$1");
-                        error += errstr;
-                    }
-
-                    spdlog::warn("{} {}", __PRETTY_FUNCTION__, error);
-                    result = QStringFromStd(error);
-                }
-            } else {
-                try {
-                    request_receive_wait<size_t>(
-                        *sys,
-                        session_actor_,
-                        std::chrono::seconds(60),
-                        global_store::save_atom_v,
-                        UriFromQUrl(path),
-                        playlists);
-                } catch (std::exception &err) {
-                    std::string error = "Selected session save to " +
-                                        StdFromQString(path.path()) + " failed!\n";
-
-                    if (std::string(err.what()) == "caf::sec::request_timeout") {
-                        error += "Backend did not return session data within timeout.";
-                    } else {
-                        auto errstr = std::string(err.what());
-                        errstr      = std::regex_replace(
-                            errstr,
-                            std::regex(R"foo(.*caf::sec::runtime_error\("([^"]+)"\).*)foo"),
-                            "$1");
-                        error += errstr;
-                    }
-
-                    spdlog::warn("{} {}", __PRETTY_FUNCTION__, error);
-                    result = QStringFromStd(error);
-                }
+                }, Qt::QueuedConnection);
             }
+            return {};
+        } catch (const XStudioError &err) {
+            if (err.caf_error() == xstudio_error::file_exists)
+                return "file_exists";
+            if (err.caf_error() == caf::sec::request_timeout)
+                return failed + "Backend did not return session data within timeout.";
+            return failed + readable(err.what());
         } catch (const std::exception &err) {
-            spdlog::warn("{} {}", __PRETTY_FUNCTION__, err.what());
+            return failed + readable(err.what());
         }
-
-        return result;
     });
 }
 

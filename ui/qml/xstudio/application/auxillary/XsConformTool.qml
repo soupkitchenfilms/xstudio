@@ -630,12 +630,15 @@ Item{
                     menuItemPosition: index
                     menuModelName: "timeline_clip_menu_"
                     onActivated: (menuContext) =>  {
-                        let items = [].concat(menuContext.theTimeline.timelineSelection.selectedIndexes)
+                        const items = menuContext.theTimeline.timelineSelection.selectedIndexes
+                        const count = siblingPref.value
                         let newitems = []
                         for(let i = 0; i < items.length; i++) {
-                            let expanded = theSessionData.modifyItemSelectionHorizontal([items[i]], 1, 1)
+                            if (theSessionData.get(items[i], "typeRole") !== "Clip") continue
+                            const expanded = count === -1 ? [items[i].parent] :
+                                theSessionData.modifyItemSelectionHorizontal([items[i]], count, count)
                             newitems = newitems.concat(
-                                expanded.filter(value => !newitems.includes(value))
+                                expanded.filter(value => !newitems.some(item => item == value))
                             )
                         }
 

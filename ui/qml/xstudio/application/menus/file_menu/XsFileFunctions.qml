@@ -84,46 +84,59 @@ Item {
         )
     }
 
-    function saveSelectionAs(path, folder, chaserFunc) {
+    function sessionSavePath(path) {
+        const name = String(path)
+        return /\.xs[tz]$/i.test(name) ? name : name + (sessionCompression ? ".xsz" : ".xst")
+    }
 
-        if (path == false) return; // save was cancelled
-
-        var spath = "" + path
-        if (!(spath.endsWith(".xst") || spath.endsWith(".xsz"))) {
-            path = path + ".xst"
+    function exportSelection() {
+        const ids = []
+        const indexes = sessionSelectionModel.selectedIndexes
+        for (const index of indexes) {
+            const playlist = theSessionData.getPlaylistIndex(index)
+            const id = playlist.valid && theSessionData.get(playlist, "containerUuidRole")
+            if (!id) break
+            ids.push(id)
         }
+        if (!ids.length || ids.length !== indexes.length) {
+            dialogHelpers.errorDialogFunc("Save Selection Failed", "Select a playlist to export.")
+            return null
+        }
+        return { session: theSessionData.sessionActorAddr, ids: ids }
+    }
 
-        Future.promise(theSessionData.saveFuture(path, sessionSelectionModel.selectedIndexes)).then(function(result){
-            // saveFuture resolves to "" on success or to an error message.
-            // Do not test result == false here: "" == false is true in
-            // JavaScript, which would treat every successful save as cancelled.
-            if (result != "") {
-                dialogHelpers.errorDialogFunc("Save Session Failed", result)
-            } else {
-                newRecentPath(path)
-                if (chaserFunc != undefined) chaserFunc()
-            }
-        })
+    function saveSelectionAs(path, folder, chaserFunc) {
+        if (path === false) return
+        const selection = exportSelection()
+        if (selection) saveToPath(sessionSavePath(path), selection, chaserFunc, false)
     }
 
     function saveSessionAs(path, folder, chaserFunc) {
+        if (path !== false)
+            saveToPath(sessionSavePath(path), null, chaserFunc, false)
+    }
 
-        if (path == false) return; // save was cancelled
+    function confirmOverwrite(path, selection, chaserFunc) {
+        dialogHelpers.multiChoiceDialog(
+            function(response) {
+                if (response === "Overwrite") saveToPath(path, selection, chaserFunc, true)
+            },
+            "Overwrite Session", "Overwrite " + helpers.pathFromURL(path) + "?",
+            ["Cancel", "Overwrite"], undefined)
+    }
 
-        var spath = "" + path
-        if (!(spath.endsWith(".xst") || spath.endsWith(".xsz"))) {
-            path = path + ".xst"
-        }
-
-        Future.promise(theSessionData.saveFuture(path)).then(function(result) {
-            // saveFuture resolves to "" on success or to an error message.
-            // Do not test result == false here: "" == false is true in
-            // JavaScript, which would treat every successful save as cancelled.
-            if (result != "") {
-                dialogHelpers.errorDialogFunc("Save Session Failed", result)
-            } else {
+    function saveToPath(path, selection, chaserFunc, overwrite) {
+        const future = selection
+            ? theSessionData.saveSelectionFuture(path, selection.session, selection.ids, overwrite)
+            : theSessionData.saveFuture(path, [], overwrite)
+        Future.promise(future).then(function(result) {
+            if (result === "") {
                 newRecentPath(path)
                 if (chaserFunc != undefined) chaserFunc()
+            } else if (!overwrite && result === "file_exists") {
+                confirmOverwrite(path, selection, chaserFunc)
+            } else {
+                dialogHelpers.errorDialogFunc("Save Session Failed", result)
             }
         })
     }
@@ -132,7 +145,7 @@ Item {
         if (response == "Save As...") {
             saveSessionNewPath(chaserFunc)
         } else if (response == "Overwrite") {
-            saveSessionAs(sessionPath, undefined, chaserFunc)
+            saveToPath(String(sessionPath), null, chaserFunc, true)
         }
     }
 
@@ -148,37 +161,37 @@ Item {
                 chaserFunc
                 )
         } else {
-            saveSessionAs(sessionPath, undefined, chaserFunc)
+            saveToPath(String(sessionPath), null, chaserFunc, true)
         }
     }
 
     function saveSessionNewPath(chaserFunc) {
-
-        dialogHelpers.showFileDialog(
-            saveSessionAs,
-            defaultSessionFolder(),
-            "Save Session",
-            sessionCompression ? "xsz" : "xst",
-            ["xStudio (*.xst *.xsz)"],
-            false,
-            false,
-            chaserFunc
-            )
-
+        chooseSessionPath(null, chaserFunc)
     }
 
     function saveSelectionNewPath(chaserFunc) {
+        const selection = exportSelection()
+        if (selection) chooseSessionPath(selection, chaserFunc)
+    }
 
+    function chooseSessionPath(selection, chaserFunc) {
         dialogHelpers.showFileDialog(
-            saveSelectionAs,
+            function(path, folder) {
+                if (path === false) return
+                const target = sessionSavePath(path)
+                if (helpers.urlExists(target))
+                    confirmOverwrite(target, selection, chaserFunc)
+                else
+                    saveToPath(target, selection, chaserFunc, false)
+            },
             defaultSessionFolder(),
             "Save Session",
             sessionCompression ? "xsz" : "xst",
             ["xStudio (*.xst *.xsz)"],
             false,
             false,
-            chaserFunc
-            )
+            chaserFunc,
+            true)
     }
 
     function doLoadSession(path) {

@@ -401,7 +401,9 @@ class SESSION_QML_EXPORT SessionModel : public caf::mixin::actor_object<JSONTree
         return saveFuture(path, selection).result();
     }
     Q_INVOKABLE QFuture<QString>
-    saveFuture(const QUrl &path, const QModelIndexList &selection = {});
+    saveFuture(const QUrl &path, const QModelIndexList &selection = {}, bool overwrite = true);
+    Q_INVOKABLE QFuture<QString> saveSelectionFuture(
+        const QUrl &path, const QString &session, const QList<QUuid> &ids, bool overwrite);
 
 
     Q_INVOKABLE QFuture<bool> importFuture(const QUrl &path, const QVariant &json);
@@ -572,6 +574,8 @@ class SESSION_QML_EXPORT SessionModel : public caf::mixin::actor_object<JSONTree
     //     const int hits) const;
 
   private:
+    QFuture<QString> writeSessionFuture(
+        const QUrl &path, const utility::UuidVector &playlists, bool overwrite);
     [[nodiscard]] bool isChildOf(const QModelIndex &parent, const QModelIndex &child) const;
     [[nodiscard]] int depthOfChild(const QModelIndex &parent, const QModelIndex &child) const;
 

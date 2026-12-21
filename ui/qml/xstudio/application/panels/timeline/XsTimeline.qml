@@ -409,6 +409,12 @@ Rectangle {
         theTimeline: timeline
     }
 
+    XsPopupMenu {
+        id: gapMenu
+        visible: false
+        menu_model_name: "timeline_gap_menu_"
+    }
+
     XsTimelineTrackMenu {
         id: trackMenu
         theTimeline: timeline
@@ -472,6 +478,16 @@ Rectangle {
 
     function addGap(parent, row, name = "NewGap", frames=24, rate=24.0) {
         return theSessionData.insertTimelineGap(row, parent, frames, rate, name)
+    }
+
+    function insertSelectedMedia(item, media) {
+        const before = helpers.makePersistent(item)
+        const destination = theSessionData.getTimelineIndex(item)
+        if (!destination.valid || destination != timelineIndex.parent) return
+        const copied = theSessionData.moveRows([media], -1, destination, true)
+        if (before.valid && copied.length && copied[0].valid &&
+            !theSessionData.get(before.parent, "lockedRole"))
+            addClip(before.parent, before.row, copied[0])
     }
 
     function addClip(parent, row, media_index,  name = "New Clip") {
@@ -762,16 +778,33 @@ Rectangle {
         theSessionData.set(index, name, "nameRole")
     }
 
-    function splitClips(indexes=[], frame=timelinePlayhead.logicalFrame) {
+    function hasSequencePlayhead(item = timelineIndex) {
+        if (!timelineIndex.valid || !timelinePlayhead.pinnedSourceMode || !timelinePlayhead.uuid)
+            return false
+        if (theSessionData.getTimelineIndex(item) != timelineIndex.parent) return false
+        const playhead = theSessionData.searchRecursive("Playhead", "typeRole", timelineIndex.parent)
+        return playhead.valid && theSessionData.get(playhead, "actorUuidRole") == timelinePlayhead.uuid
+    }
+
+    function splitClips(indexes=[], frame) {
+        if (frame === undefined) {
+            if (!hasSequencePlayhead(indexes.length ? indexes[0] : timelineIndex)) return
+            frame = timelinePlayhead.logicalFrame
+        }
         if(!indexes.length) {
-            let cind = theSessionData.getTimelineClipIndex(timelineIndex, timelinePlayhead.logicalFrame)
+            let cind = theSessionData.getTimelineClipIndex(timelineIndex, frame)
             if(cind.valid)
                 indexes = [cind]
         }
 
         for(let i=0; i < indexes.length; i++) {
-            if(theSessionData.get(indexes[i], "typeRole") == "Clip" && !theSessionData.get(indexes[i], "lockedRole") && !theSessionData.get(indexes[i].parent, "lockedRole"))
-                splitClip(indexes[i], theSessionData.get(indexes[i], "trimmedStartRole") + frame - theSessionData.startFrameInParent(indexes[i]))
+            const clip = indexes[i]
+            if (theSessionData.get(clip, "typeRole") === "Clip" && !theSessionData.get(clip, "lockedRole") &&
+                !theSessionData.get(clip.parent, "lockedRole")) {
+                const offset = frame - theSessionData.startFrameInParent(clip)
+                if (Number.isInteger(offset) && offset > 0 && offset < theSessionData.get(clip, "trimmedDurationRole"))
+                    splitClip(clip, theSessionData.get(clip, "trimmedStartRole") + offset)
+            }
         }
     }
 
@@ -1707,17 +1740,20 @@ Rectangle {
                 }
             }
 
+            function startPan(x, y) {
+                const stack = list_view.itemAtIndex(0)
+                isScrolling = !!stack && stack.itemTypeRole === "Stack" && stack.scrollbar.width > 0
+                if (isScrolling) {
+                    initialValue = stack.currentPosition()
+                    initialPosition = Qt.point(x, y)
+                }
+            }
+
             function mousePressed(button, mouseX, mouseY, modifiers, pressed=false) {
                 if(button == Qt.MiddleButton) {
                     // middle-drag pans the timeline, same as hold-key scrolling mode
-                    if(pressed) {
-                        isScrolling = true
-                        // SKF 0017: same guard 0006 gives jumpToFrame — an
-                        // empty timeline has no item 0
-                        initialValue = list_view.itemAtIndex(0)
-                            ? list_view.itemAtIndex(0).currentPosition() : 0
-                        initialPosition = Qt.point(mouseX, mouseY)
-                    }
+                    if (pressed)
+                        startPan(mouseX, mouseY)
                 } else if(button == Qt.RightButton) {
                     if(editMode != "Select")
                         adjustSelection(button, mouseX, mouseY, modifiers)
@@ -1733,7 +1769,12 @@ Rectangle {
                         let ctype = timelineSelection.selectedIndexes[0].model.get(timelineSelection.selectedIndexes[0], "typeRole")
                         if(ctype == "Clip")
                             showClipMenu(mouseX, mouseY)//-timelineMenu.height)
-                        else if (["Audio Track", "Video Track"].includes(ctype))
+                        else if (ctype == "Gap") {
+                            const point = mapToItem(timeline, mouseX, mouseY)
+                            gapMenu.x = point.x
+                            gapMenu.y = point.y
+                            gapMenu.visible = true
+                        } else if (["Audio Track", "Video Track"].includes(ctype))
                             showTrackMenu(mouseX, mouseY)//-timelineMenu.height)
                     }
                 } else if(button == Qt.LeftButton) {
@@ -1743,9 +1784,7 @@ Rectangle {
                         initialValue = scaleX
                         initialPosition = Qt.point(mouseX, mouseY)
                     } else if(pressed && scrollingModeActive) {
-                        isScrolling = scrollingModeActive
-                        initialValue = list_view.itemAtIndex(0).currentPosition()
-                        initialPosition = Qt.point(mouseX, mouseY)
+                        startPan(mouseX, mouseY)
                     } else if(pressed && editMode == "Cut" && modifiers == Qt.NoModifier && hovered.itemTypeRole == "Clip") {
                         if(!theTimeline.timelineSelection.selectedIndexes.includes(hovered.modelIndex()))
                             adjustSelection(button, mouseX, mouseY, modifiers)
@@ -1809,6 +1848,11 @@ Rectangle {
             }
 
             onPositionChanged: mouse => {
+                const stack = list_view.itemAtIndex(0)
+                if (!stack || stack.itemTypeRole !== "Stack") {
+                    isScrolling = false
+                    return
+                }
                 if(isScaling) {
                     // cap min scale to fit timeline.
                     // scaleX = Math.max(minScaleX, initialValue - ((initialPosition.x - mouse.x)/40.0))
@@ -1832,8 +1876,12 @@ Rectangle {
                     }
                     list_view.itemAtIndex(0).jumpToFrame(timelinePlayhead.logicalFrame, ListView.Contain)
                 } else if (isScrolling) {
-                    let np = (list_view.itemAtIndex(0).scrollbar.size / list_view.itemAtIndex(0).scrollbar.width) * (initialPosition.x - mouse.x)
-                    let rnp = list_view.itemAtIndex(0).jumpToPosition(initialValue + np)
+                    if (stack.scrollbar.width <= 0) {
+                        isScrolling = false
+                        return
+                    }
+                    let np = (stack.scrollbar.size / stack.scrollbar.width) * (initialPosition.x - mouse.x)
+                    let rnp = stack.jumpToPosition(initialValue + np)
 
                     // reset if we hit bounds.
                     if(rnp != (initialValue + np)) {
@@ -2108,7 +2156,10 @@ Rectangle {
                     if(button == Qt.RightButton && hovered.isSelected) {
                         // ignored
                     } else if(button == Qt.RightButton && modifiers != Qt.ControlModifier) {
-                        selectItem()
+                        if (hovered.itemTypeRole == "Gap")
+                            timelineSelection.select(hovered.modelIndex(), ItemSelectionModel.ClearAndSelect)
+                        else
+                            selectItem()
                     } else {
                         if (modifiers == Qt.ShiftModifier) {
                             // validate selection, we don't allow mixed items..
@@ -2225,7 +2276,7 @@ Rectangle {
                 property var setTrackHeaderWidth: timeline.setTrackHeaderWidth
                 property var timelineSelection: timeline.timelineSelection
                 property int playheadFrame: timeline.playheadFrame
-                property string itemFlag: defaultClip
+                property string itemFlag: ""
 
                 property var draggingStarted: ma.draggingStarted
                 property var dragging: ma.dragging

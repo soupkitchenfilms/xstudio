@@ -114,7 +114,7 @@ Rectangle {
 		height: Math.ceil(control.itemHeight * control.scaleY)
 
 		isHovered: control.isHovered
-		itemFlag: control.itemFlag
+		itemFlag: control.itemFlag || defaultClip
 		trackIndex: trackIndexRole
 		setTrackHeaderWidth: control.setTrackHeaderWidth
 		text: nameRole

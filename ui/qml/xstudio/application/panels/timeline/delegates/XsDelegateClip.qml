@@ -176,7 +176,8 @@ RowLayout {
 
 		availableStart: availableStartRole
 		availableDuration: availableDurationRole
-		primaryColor: itemFlag != "" ?  itemFlag : defaultClip
+		hasFlag: itemFlag !== ""
+		primaryColor: hasFlag ? itemFlag : defaultClip
         mediaFlagColour: mediaFlag.value == undefined || mediaFlag.value == "" ? "transparent" : mediaFlag.value
 
 	    XsModelProperty {

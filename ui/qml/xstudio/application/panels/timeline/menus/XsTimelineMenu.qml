@@ -15,6 +15,40 @@ XsPopupMenu {
     property var theTimeline: panelContext.theTimeline
     property var timelineSelection: theTimeline.timelineSelection
 
+    Loader {
+        id: selectionLoader
+        active: !!timelineSelection && timelineSelection.selectedIndexes.length > 0
+        sourceComponent: XsModelPropertyMap {
+            index: timelineSelection && timelineSelection.selectedIndexes.length
+                ? timelineSelection.selectedIndexes[0] : helpers.qModelIndex()
+        }
+    }
+    readonly property var selectedItem: selectionLoader.item
+
+    readonly property bool hasMarkedRange: !!selectedItem && selectedItem.index.valid &&
+        timelineSelection.selectedIndexes.length === 1 &&
+        ["Audio Track", "Video Track"].includes(selectedItem.values.typeRole) &&
+        theTimeline.hasSequencePlayhead(selectedItem.index) &&
+        !selectedItem.values.lockedRole && timelinePlayhead.enableLoopRange &&
+        // With loop selection on, the loop is the selected track itself, not a mark.
+        !theTimeline.loopSelection &&
+        Number.isInteger(timelinePlayhead.loopStartFrame) &&
+        timelinePlayhead.loopStartFrame >= selectedItem.values.trimmedStartRole &&
+        Number.isInteger(timelinePlayhead.loopEndFrame) &&
+        timelinePlayhead.loopEndFrame >= timelinePlayhead.loopStartFrame &&
+        timelinePlayhead.loopEndFrame < selectedItem.values.trimmedStartRole + selectedItem.values.trimmedDurationRole
+    readonly property int markedDuration: hasMarkedRange ? timelinePlayhead.loopEndFrame - timelinePlayhead.loopStartFrame + 1 : 0
+
+    function insertionItem() {
+        if (!selectedItem) return null
+        const item = selectedItem.index
+        if (item.valid && ["Clip", "Gap"].includes(selectedItem.values.typeRole) &&
+            item.parent.valid && ["Audio Track", "Video Track"].includes(theSessionData.get(item.parent, "typeRole")) &&
+            !theSessionData.get(item.parent, "lockedRole"))
+            return item
+        return null
+    }
+
     function addMarker(new_name, button) {
         if (button == "Add") {
             theTimeline.markerModel().addMarker(
@@ -323,11 +357,20 @@ XsPopupMenu {
         panelContext: timelineMenu.panelContext
     }
     XsMenuModelItem {
-        text: qsTr("Move Range")
+        text: qsTr("Move Range to Playhead")
         menuPath: "Adjust"
         menuItemPosition: 7
-        menuModelName: timelineMenu.menu_model_name
-        onActivated: theTimeline.moveItemFrames(timelineSelection.selectedIndexes[0], 0, 20, 40, true)
+        menuModelName: "timeline_track_menu_"
+        enabled: timelineMenu.hasMarkedRange && Number.isInteger(timelinePlayhead.logicalFrame) &&
+            timelinePlayhead.logicalFrame >= selectedItem.values.trimmedStartRole &&
+            (timelinePlayhead.logicalFrame + markedDuration <= timelinePlayhead.loopStartFrame ||
+             timelinePlayhead.logicalFrame > timelinePlayhead.loopEndFrame) &&
+            timelinePlayhead.logicalFrame < timelinePlayhead.durationFrames
+        onActivated: {
+            if (enabled && selectedItem && theTimeline.hasSequencePlayhead(selectedItem.index))
+                theTimeline.moveItemFrames(selectedItem.index, timelinePlayhead.loopStartFrame,
+                    timelineMenu.markedDuration, timelinePlayhead.logicalFrame, true)
+        }
         panelContext: timelineMenu.panelContext
     }
     XsMenuModelItem {
@@ -342,8 +385,12 @@ XsPopupMenu {
         text: qsTr("Delete Range")
         menuPath: "Adjust"
         menuItemPosition: 9
-        menuModelName: timelineMenu.menu_model_name
-        onActivated: theTimeline.deleteItemFrames(timelineSelection.selectedIndexes[0], 10, 20)
+        menuModelName: "timeline_track_menu_"
+        enabled: timelineMenu.hasMarkedRange
+        onActivated: {
+            if (enabled && selectedItem && theTimeline.hasSequencePlayhead(selectedItem.index))
+                theTimeline.deleteItemFrames(selectedItem.index, timelinePlayhead.loopStartFrame, timelineMenu.markedDuration)
+        }
         panelContext: timelineMenu.panelContext
     }
     XsMenuModelItem {
@@ -394,35 +441,47 @@ XsPopupMenu {
         onActivated: theTimeline.lockItems(timelineSelection.selectedIndexes, false)
         panelContext: timelineMenu.panelContext
     }
-    XsMenuModelItem {
-        text: qsTr("Add Media")
-        menuPath: "Adjust"
-        menuItemPosition: 13
-        menuModelName: timelineMenu.menu_model_name
-        onActivated: theTimeline.addClip(
-                timelineSelection.selectedIndexes[0].parent, timelineSelection.selectedIndexes[0].row,
-                viewedMediaSetIndex
-            )
-        panelContext: timelineMenu.panelContext
+    component InsertionActions: Item {
+        id: insertionActions
+        required property string modelName
+
+        XsMenuModelItem {
+            text: qsTr("Add Media")
+            menuPath: "Adjust"
+            menuItemPosition: 13
+            menuModelName: insertionActions.modelName
+            onActivated: {
+                const item = timelineMenu.insertionItem()
+                if (!item || !mediaSelectionModel.selectedIndexes.length) return
+                const media = mediaSelectionModel.selectedIndexes[0]
+                if (media.valid && theSessionData.get(media, "typeRole") === "Media")
+                    theTimeline.insertSelectedMedia(item, media)
+            }
+            panelContext: timelineMenu.panelContext
+        }
+        XsMenuModelItem {
+            text: qsTr("Add Gap")
+            menuPath: "Adjust"
+            menuItemPosition: 14
+            menuModelName: insertionActions.modelName
+            onActivated: {
+                const item = timelineMenu.insertionItem()
+                if (item)
+                    theTimeline.addGap(item.parent, item.row)
+            }
+            panelContext: timelineMenu.panelContext
+        }
     }
-    XsMenuModelItem {
-        text: qsTr("Add Gap")
-        menuPath: "Adjust"
-        menuItemPosition: 14
-        menuModelName: timelineMenu.menu_model_name
-        onActivated: theTimeline.addGap(timelineSelection.selectedIndexes[0].parent, timelineSelection.selectedIndexes[0].row)
-        panelContext: timelineMenu.panelContext
-    }
+    InsertionActions { modelName: "timeline_clip_menu_" }
+    InsertionActions { modelName: "timeline_gap_menu_" }
     XsMenuModelItem {
         text: qsTr("Split")
         menuPath: "Adjust"
         menuItemPosition: 15
-        menuModelName: timelineMenu.menu_model_name
+        menuModelName: "timeline_clip_menu_"
         onActivated: {
-            if(timelineSelection.selectedIndexes.length) {
-                let index = timelineSelection.selectedIndexes[0]
-                theTimeline.splitClip(index, theSessionData.get(index, "trimmedStartRole") + (theSessionData.get(index, "trimmedDurationRole") /2))
-            }
+            if (timelineSelection.selectedIndexes.length)
+                theTimeline.splitClips([timelineSelection.selectedIndexes[0]])
         }
         panelContext: timelineMenu.panelContext
     }
@@ -436,39 +495,6 @@ XsPopupMenu {
             for(let i=0;i<indexes.length; i++) {
                 theSessionData.duplicateRows(indexes[i].row, 1, indexes[i].parent)
             }
-        }
-        panelContext: timelineMenu.panelContext
-    }
-    XsMenuModelItem {
-        text: qsTr("Change Name")
-        menuPath: "State"
-        menuItemPosition: 16
-        menuModelName: timelineMenu.menu_model_name
-        onActivated: {
-            let indexes = timelineSelection.selectedIndexes
-            for(let i=0;i<indexes.length; i++) {
-                set_name_dialog.index = indexes[i]
-                set_name_dialog.text = theSessionData.get(indexes[i], "nameRole")
-                set_name_dialog.open()
-            }
-        }
-        panelContext: timelineMenu.panelContext
-    }
-    XsMenuModelItem {
-        text: qsTr("Add Item")
-        menuPath: "Adjust"
-        menuItemPosition: 17
-        menuModelName: timelineMenu.menu_model_name
-        onActivated: {
-            if(timelineSelection.selectedIndexes.length) {
-                new_item_dialog.insertion_parent = timelineSelection.selectedIndexes[0].parent
-                new_item_dialog.insertion_row = timelineSelection.selectedIndexes[0].row
-            }
-            else {
-                new_item_dialog.insertion_parent = viewedMediaSetProperties.index
-                new_item_dialog.insertion_row = 0
-            }
-            new_item_dialog.open()
         }
         panelContext: timelineMenu.panelContext
     }
