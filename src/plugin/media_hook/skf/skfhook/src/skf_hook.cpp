@@ -74,11 +74,15 @@ struct Config {
     bool loaded = false;
 };
 
+// The build sets the site's path with -DSKF_MEDIA_HOOK_JSON_DEFAULT=<file>.
+#ifndef SKF_MEDIA_HOOK_JSON_DEFAULT
+#define SKF_MEDIA_HOOK_JSON_DEFAULT "/opt/xstudio/etc/skf_media_hook.json"
+#endif
+
 std::string config_path() {
     if (const char *e = getenv("SKF_MEDIA_HOOK_JSON"); e && *e)
         return e;
-    return "/opt/xstudio/etc/"
-           "skf_media_hook.json";
+    return SKF_MEDIA_HOOK_JSON_DEFAULT;
 }
 
 bool stat_of(const std::string &p, struct stat *st) { return ::stat(p.c_str(), st) == 0; }
