@@ -681,7 +681,9 @@ std::string OCIOColourPipeline::view_for_source(
     // enabled after.
     if (is_untonemapped) {
         view = untonemapped_view;
-    } else if (!force_global_view_ && !global_settings_.global_view && !override_view.empty()) {
+    } else if (!force_global_view_ && !global_settings_.global_view && !override_view.empty() &&
+               !(override_view == "Raw" &&
+                 src_colour_mgmt_metadata.get_or("override_view_is_automatic", false))) {
         view = override_view;
     } else if (!force_global_view_ && !global_settings_.global_view) {
         view = m_engine_.automatic_view(src_colour_mgmt_metadata);

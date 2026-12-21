@@ -2,7 +2,10 @@
 #pragma once
 
 #include <caf/all.hpp>
+#include <cstdint>
+#include <functional>
 #include <limits>
+#include <memory>
 
 #include "xstudio/media/media.hpp"
 #include "xstudio/utility/container.hpp"
@@ -65,6 +68,10 @@ class MediaActor : public caf::event_based_actor {
         const media::MediaType mt,
         const bool auto_select_source_if_failed = false);
 
+    void gather_local_copy(caf::typed_response_promise<utility::UuidActor> rp,
+                           const caf::actor &copy_hook);
+    bool set_current_source(const utility::Uuid &uuid, media::MediaType media_type);
+
     void auto_set_current_source(
         const media::MediaType media_type, caf::typed_response_promise<bool> rp);
 
@@ -87,6 +94,8 @@ class MediaActor : public caf::event_based_actor {
     caf::actor json_store_;
     std::map<utility::Uuid, caf::actor> media_sources_;
     utility::UuidList bookmark_uuids_;
+    std::map<utility::Uuid, std::vector<caf::typed_response_promise<utility::UuidActor>>>
+        local_copy_requests_;
     bool pending_change_{false};
     utility::JsonTree media_list_columns_config_;
     utility::JsonStore human_readable_info_;
@@ -177,7 +186,13 @@ class MediaSourceActor : public caf::event_based_actor {
 
     void send_stream_metadata_to_stream_actors(const utility::JsonStore &meta);
 
-    void duplicate(caf::typed_response_promise<utility::UuidUuidActor> rp);
+    void duplicate(caf::typed_response_promise<utility::UuidUuidActor> rp,
+                   const utility::UuidActor &destination,
+                   std::function<void()> copied = {});
+    void verify_local_copy(caf::typed_response_promise<utility::UuidUuidActor> rp,
+                           const caf::actor &hook, const caf::actor &owner,
+                           const utility::MediaReference &original, uint64_t revision,
+                           const caf::uri &local, const utility::UuidActor &copy);
 
     void build_media_streams(
         caf::typed_response_promise<bool> rp,
@@ -187,6 +202,11 @@ class MediaSourceActor : public caf::event_based_actor {
     inline static const std::string NAME = "MediaSourceActor";
     void init();
 
+    uint64_t reference_revision_{0};
+    using ColourWaiters = std::vector<std::function<void(bool)>>;
+    void run_import_hook(const std::shared_ptr<ColourWaiters> &waiters);
+    std::shared_ptr<ColourWaiters> pending_colour_;
+    bool colour_ready_{true};
     MediaSource base_;
     caf::actor json_store_;
     std::map<utility::Uuid, caf::actor> media_streams_;

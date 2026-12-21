@@ -55,6 +55,14 @@ MediaStreamActor::MediaStreamActor(
 }
 
 caf::message_handler MediaStreamActor::message_handler() {
+    auto update_stream = [this](const JsonStore &json, const std::string &path) {
+        if (path == "/metadata/stream/@" &&
+            json.contains(nlohmann::json::json_pointer("/side_data/rotation")))
+            apply_auto_rotation(json.get("/side_data/rotation").get<float>());
+        base_.send_changed();
+        mail(utility::event_atom_v, change_atom_v).send(base_.event_group());
+    };
+
     return caf::message_handler{
         [=](xstudio::broadcast::broadcast_down_atom, const caf::actor_addr &) {},
 
@@ -109,14 +117,20 @@ caf::message_handler MediaStreamActor::message_handler() {
         },
 
         [=](json_store::set_json_atom atom, const JsonStore &json, const std::string &path) {
-            // metadata changed - need to broadcast an update
-            if (path == "/metadata/stream/@" &&
-                json.contains(nlohmann::json::json_pointer("/side_data/rotation"))) {
-                apply_auto_rotation(json.get("/side_data/rotation").get<float>());
-            }
-            base_.send_changed();
-            mail(utility::event_atom_v, change_atom_v).send(base_.event_group());
+            update_stream(json, path);
             return mail(atom, json, path).delegate(jsn_handler_.json_actor());
+        },
+
+        [=](media_metadata::get_metadata_atom, const JsonStore &streams) {
+            for (const auto &stream : streams) {
+                if (stream.contains("index") && stream.at("index") == base_.detail().index_) {
+                    const JsonStore metadata(stream);
+                    update_stream(metadata, "/metadata/stream/@");
+                    anon_mail(json_store::set_json_atom_v, metadata, "/metadata/stream/@", false)
+                        .send(jsn_handler_.json_actor());
+                    break;
+                }
+            }
         },
 
         [=](media::pixel_aspect_atom, const double new_aspect) {
@@ -134,10 +148,15 @@ caf::message_handler MediaStreamActor::message_handler() {
             mail(json_store::get_json_atom_v, "")
                 .request(jsn_handler_.json_actor(), infinite)
                 .then([=](const JsonStore &meta) mutable {
-                    const auto uuid  = utility::Uuid::generate();
-                    const auto actor = spawn<MediaStreamActor>(base_.detail(), uuid, meta);
+                    const auto uuid = utility::Uuid::generate();
+                    auto stream = base_;
+                    stream.set_uuid(uuid);
+                    JsonStore state;
+                    state["base"] = stream.serialise();
+                    state["store"] = meta;
+                    const auto actor = spawn<MediaStreamActor>(state);
                     rp.deliver(UuidActor(uuid, actor));
-                });
+                }, [=](const error &err) mutable { rp.deliver(err); });
 
             return rp;
         },

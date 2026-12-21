@@ -19,6 +19,7 @@ class MediaHookWorkerActor : public caf::event_based_actor {
     inline static const std::string NAME = "MediaHookWorkerActor";
     caf::behavior behavior_;
     std::vector<caf::actor> hooks_;
+    caf::actor local_copy_hook_;
 
     void do_clip_hook(
         caf::typed_response_promise<bool> rp,

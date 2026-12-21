@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include <charconv>
 #include <exception>
 #include <fmt/format.h>
 #include <iostream>
@@ -58,7 +59,11 @@ void Timecode::total_frames(const unsigned int f) {
 void Timecode::set_timecode(const std::string &timecode) {
     unsigned int h, m, s, f;
 
-    if (sscanf(timecode.c_str(), "%2u%*1c%2u%*1c%2u%*1c%2u", &h, &m, &s, &f) == 4) {
+    int frame_pos = -1;
+    if (sscanf(timecode.c_str(), "%2u%*1c%2u%*1c%2u%*1c%n", &h, &m, &s, &frame_pos) == 3 &&
+        frame_pos >= 0 &&
+        std::from_chars(timecode.data() + frame_pos, timecode.data() + timecode.size(), f).ec ==
+            std::errc{}) {
         hours_   = h;
         minutes_ = m;
         seconds_ = s;

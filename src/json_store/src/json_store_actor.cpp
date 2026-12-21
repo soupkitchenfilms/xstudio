@@ -18,6 +18,31 @@ using namespace caf;
 
 namespace {
 
+// Apply edits to leaves that still match the snapshot used by the caller.
+void apply_changes(
+    nlohmann::json &live, const nlohmann::json &before, const nlohmann::json &after) {
+    if (before == after)
+        return;
+    if (live == before) {
+        live = after;
+        return;
+    }
+    if (!live.is_object() || !after.is_object() || !(before.is_object() || before.is_null()))
+        return;
+    for (const auto &[key, value] : before.items()) {
+        if (!after.contains(key) && live.contains(key) && live.at(key) == value)
+            live.erase(key);
+    }
+    for (const auto &[key, value] : after.items()) {
+        if (live.contains(key)) {
+            static const nlohmann::json missing;
+            apply_changes(live.at(key), before.contains(key) ? before.at(key) : missing, value);
+        } else if (!before.contains(key)) {
+            live[key] = value;
+        }
+    }
+}
+
 void recursive_get_all_paths(
     std::string curr_path,
     std::vector<std::string> &allpaths,
@@ -116,6 +141,19 @@ JsonStoreActor::JsonStoreActor(
         [=](patch_atom, const JsonStore &json) -> bool {
             json_store_ = json_store_.patch(json);
             broadcast_change();
+            return true;
+        },
+
+        [=](merge_json_atom, const JsonStore &before, const JsonStore &after) -> bool {
+            apply_changes(json_store_, before, after);
+            broadcast_change();
+            return true;
+        },
+
+        [=](merge_json_atom, const JsonStore &fields, const std::string &path) -> bool {
+            auto &target = json_store_[nlohmann::json::json_pointer(path)];
+            target.update(fields);
+            broadcast_change(target, path, false);
             return true;
         },
 

@@ -794,7 +794,9 @@ caf::message_handler MediaSourceActor::message_handler() {
             // MediaReference(URI("file:///user_data/ted/DRG/O_006_tcf_6140_comp_v045_422.mov"),
             // True, FrameRate())
 
-            if (mr != base_.media_reference() || force_change_signal) {
+            if (mr != base_.media_reference() || force_change_signal ||
+                mr.start_frame_offset() != base_.media_reference().start_frame_offset()) {
+                ++reference_revision_;
 
                 if (mr.uri() != base_.media_reference().uri() ||
                     mr.duration().duration() == timebase::k_flicks_zero_seconds) {
@@ -1018,6 +1020,12 @@ caf::message_handler MediaSourceActor::message_handler() {
             return mail(atom, json).delegate(json_store_);
         },
 
+        [=](json_store::merge_json_atom atom, const JsonStore &before, const JsonStore &after) {
+            base_.send_changed();
+            mail(utility::event_atom_v, change_atom_v).send(base_.event_group());
+            return mail(atom, before, after).delegate(json_store_);
+        },
+
         [=](json_store::merge_json_atom atom, const JsonStore &json) {
             // metadata changed - need to broadcast an update
             base_.send_changed();
@@ -1029,6 +1037,12 @@ caf::message_handler MediaSourceActor::message_handler() {
             // metadata changed - need to broadcast an update
             base_.send_changed();
             mail(utility::event_atom_v, change_atom_v).send(base_.event_group());
+            if (path == "/colour_pipeline/override_view") {
+                JsonStore edit;
+                edit["override_view"] = json;
+                edit["override_view_is_automatic"] = false;
+                return mail(json_store::merge_json_atom_v, edit, "/colour_pipeline").delegate(json_store_);
+            }
             return mail(atom, json, path).delegate(json_store_);
         },
 
@@ -1247,9 +1261,58 @@ caf::message_handler MediaSourceActor::message_handler() {
             return rp;
         },
 
+        [=](media_hook::gather_media_sources_atom atom,
+            const caf::actor &copy_hook, const caf::actor &owner) -> result<UuidUuidActor> {
+            if (!base_.has_type(MT_IMAGE))
+                return UuidUuidActor{};
+            auto rp = make_response_promise<UuidUuidActor>();
+            const auto original = base_.media_reference();
+            const auto revision = reference_revision_;
+            auto gather = [=](bool ready) mutable {
+                if (!ready || revision != reference_revision_)
+                    return rp.deliver(UuidUuidActor{});
+                mail(atom, original, false)
+                    .request(copy_hook, infinite)
+                    .then(
+                        [=](const caf::uri &local) mutable {
+                            if (local.empty() || revision != reference_revision_)
+                                return rp.deliver(UuidUuidActor{});
+                            auto copy = original;
+                            copy.set_uri(local);
+                            auto source = base_;
+                            source.clear();
+                            source.set_name("SSD");
+                            source.set_uuid(Uuid::generate());
+                            source.set_media_reference(copy);
+                            JsonStore state;
+                            state["base"] = source.serialise();
+                            state["actors"] = nlohmann::json::object();
+                            UuidActor destination(source.uuid(), spawn<MediaSourceActor>(state));
+                            duplicate(rp, destination, [=]() mutable {
+                                verify_local_copy(rp, copy_hook, owner, original, revision,
+                                                  local, destination);
+                            });
+                        },
+                        [=](const error &err) mutable { rp.deliver(err); });
+            };
+            if (pending_colour_) {
+                pending_colour_->push_back(std::move(gather));
+            } else if (!colour_ready_) {
+                pending_colour_ = std::make_shared<ColourWaiters>();
+                pending_colour_->push_back(std::move(gather));
+                run_import_hook(pending_colour_);
+            } else {
+                gather(true);
+            }
+            return rp;
+        },
+
         [=](utility::duplicate_atom) -> result<UuidUuidActor> {
             auto rp = make_response_promise<UuidUuidActor>();
-            duplicate(rp);
+            auto uuid = Uuid::generate();
+            auto actor = spawn<MediaSourceActor>(
+                base_.name(), base_.reader(), base_.media_reference(), uuid);
+            duplicate(rp, UuidActor(uuid, actor));
             return rp;
         },
 
@@ -1321,6 +1384,7 @@ caf::message_handler MediaSourceActor::message_handler() {
                                         partial_seq_behaviour.get<std::string>());
                                     if (p != partialSeqNameMap.end()) {
                                         if (p->second != base_.partial_seq_behaviour()) {
+                                            ++reference_revision_;
                                             base_.set_partial_seq_behaviour(p->second);
                                             rp.delegate(
                                                 caf::actor_cast<caf::actor>(this), atom, true);
@@ -1988,52 +2052,62 @@ void MediaSourceActor::update_stream_media_reference(
         // number to set the timecode.
         media_reference.set_timecode_from_frames();
     }
+    ++reference_revision_;
     base_.set_media_reference(media_reference);
     uri_status_cache_.clear();
 }
 
 void MediaSourceActor::send_stream_metadata_to_stream_actors(const utility::JsonStore &meta) {
 
-    // the metadata object returned by ffprobe is for the whole file with the metadata for
-    // each stream also included in an array. Here we search for the stream metadata and
-    // pass it to the relevant MediaStreamActor to own.
-
-    if (meta.contains("streams") and meta["streams"].is_array()) {
-        const auto streams = meta["streams"];
-        for (const auto &stream : streams) {
-            if (stream.contains("index") and stream["index"].is_number_integer()) {
-                // stream is a ref.. we need a local copy to use in our response
-                // (which gets copied again by the [=])
-                utility::JsonStore stream_metadata = stream;
-                int idx                            = stream_metadata["index"].get<int>();
-                mail(get_media_stream_atom_v, idx)
-                    .request(caf::actor_cast<caf::actor>(this), infinite)
-                    .then(
-                        [=](caf::actor stream) {
-                            if (stream) {
-                                anon_mail(
-                                    json_store::set_json_atom_v,
-                                    stream_metadata,
-                                    "/metadata/stream/@")
-                                    .send(stream);
-                            }
-                        },
-                        [=](caf::error &err) {
-                            // std::cerr << to_string(err) << "\n";
-                        });
-            }
-        }
+    if (meta.contains("streams") && meta.at("streams").is_array()) {
+        const JsonStore streams(meta.at("streams"));
+        for (const auto &entry : media_streams_)
+            mail(media_metadata::get_metadata_atom_v, streams).send(entry.second);
     }
 }
 
-void MediaSourceActor::duplicate(caf::typed_response_promise<utility::UuidUuidActor> rp) {
-    auto uuid = utility::Uuid::generate();
-    auto actor =
-        spawn<MediaSourceActor>(base_.name(), base_.reader(), base_.media_reference(), uuid);
+void MediaSourceActor::verify_local_copy(
+    caf::typed_response_promise<UuidUuidActor> rp, const caf::actor &hook,
+    const caf::actor &owner, const MediaReference &original, uint64_t revision,
+    const caf::uri &local, const UuidActor &copy) {
+    auto discard = [=]() mutable {
+        send_exit(copy.actor(), caf::exit_reason::user_shutdown);
+        rp.deliver(UuidUuidActor{});
+    };
+    auto fail = [=](const error &err) mutable {
+        send_exit(copy.actor(), caf::exit_reason::user_shutdown);
+        rp.deliver(err);
+    };
+    mail(media_hook::gather_media_sources_atom_v, original, true)
+        .request(hook, infinite)
+        .then(
+            [=](const caf::uri &verified) mutable {
+                if (verified != local || revision != reference_revision_)
+                    return discard();
+                // Defer reference edits until the parent has committed its selection.
+                const UuidUuidActor candidate(base_.uuid(), copy);
+                mail(media_hook::gather_media_sources_atom_v, candidate)
+                    .request(owner, infinite)
+                    .await([=](bool attached) mutable {
+                        if (attached)
+                            rp.deliver(candidate);
+                        else
+                            discard();
+                    }, fail);
+            },
+            fail);
+}
 
-    // using a lambda to try and make this more, err, 'readable'
-    auto copy_metadata = [=](UuidActor destination,
-                             caf::typed_response_promise<UuidUuidActor> rp) {
+void MediaSourceActor::duplicate(
+    caf::typed_response_promise<utility::UuidUuidActor> rp,
+    const UuidActor &destination, std::function<void()> copied) {
+    auto fail = [=](const error &err) mutable {
+        if (rp.pending()) {
+            send_exit(destination.actor(), caf::exit_reason::user_shutdown);
+            rp.deliver(err);
+        }
+    };
+    auto copy_metadata = [=]() mutable {
         mail(json_store::get_json_atom_v)
             .request(json_store_, infinite)
             .then(
@@ -2041,12 +2115,18 @@ void MediaSourceActor::duplicate(caf::typed_response_promise<utility::UuidUuidAc
                     mail(json_store::set_json_atom_v, meta)
                         .request(destination.actor(), infinite)
                         .then(
-                            [=](bool) mutable {
-                                rp.deliver(UuidUuidActor(base_.uuid(), destination));
+                            [=](bool stored) mutable {
+                                if (!stored)
+                                    return fail(make_error(xstudio_error::error,
+                                                           "Could not copy source metadata"));
+                                if (copied)
+                                    copied();
+                                else
+                                    rp.deliver(UuidUuidActor(base_.uuid(), destination));
                             },
-                            [=](const error &err) mutable { rp.deliver(err); });
+                            fail);
                 },
-                [=](const error &err) mutable { rp.deliver(err); });
+                fail);
     };
 
     // duplicate streams..
@@ -2058,9 +2138,13 @@ void MediaSourceActor::duplicate(caf::typed_response_promise<utility::UuidUuidAc
                 .request(p.second, infinite)
                 .await(
                     [=](UuidActor stream) mutable {
+                        if (!rp.pending()) {
+                            send_exit(stream.actor(), caf::exit_reason::user_shutdown);
+                            return;
+                        }
                         // add the stream to the duplicated media_source_actor
                         mail(add_media_stream_atom_v, stream)
-                            .request(actor, infinite)
+                            .request(destination.actor(), infinite)
                             .await(
                                 [=](UuidActor) mutable {
                                     // set the current stream as required
@@ -2070,7 +2154,7 @@ void MediaSourceActor::duplicate(caf::typed_response_promise<utility::UuidUuidAc
                                             current_media_stream_atom_v,
                                             MT_IMAGE,
                                             stream.uuid())
-                                            .send(actor);
+                                            .send(destination.actor());
 
                                     } else if (p.first == base_.current(MT_AUDIO)) {
 
@@ -2078,21 +2162,41 @@ void MediaSourceActor::duplicate(caf::typed_response_promise<utility::UuidUuidAc
                                             current_media_stream_atom_v,
                                             MT_AUDIO,
                                             stream.uuid())
-                                            .send(actor);
+                                            .send(destination.actor());
                                     }
 
                                     (*source_count)--;
                                     if (!(*source_count)) {
-                                        copy_metadata(UuidActor(uuid, actor), rp);
+                                        copy_metadata();
                                     }
                                 },
-                                [=](const error &err) mutable { rp.deliver(err); });
+                                [=](const error &err) mutable {
+                                    send_exit(stream.actor(), caf::exit_reason::user_shutdown);
+                                    fail(err);
+                                });
                     },
-                    [=](const error &err) mutable { rp.deliver(err); });
+                    fail);
         }
     } else {
-        copy_metadata(UuidActor(uuid, actor), rp);
+        copy_metadata();
     }
+}
+
+void MediaSourceActor::run_import_hook(const std::shared_ptr<ColourWaiters> &waiters) {
+    auto finish = [=](bool ok) {
+        if (pending_colour_ == waiters) {
+            pending_colour_.reset();
+            colour_ready_ = ok;
+        }
+        for (auto &resume : *waiters)
+            resume(ok);
+    };
+    mail(media_hook::get_media_hook_atom_v)
+        .request(actor_cast<caf::actor>(this), infinite)
+        .then(finish, [=](const error &err) {
+            log_caf_error(err);
+            finish(false);
+        });
 }
 
 void MediaSourceActor::build_media_streams(
@@ -2140,6 +2244,10 @@ void MediaSourceActor::build_media_streams(
         }
     }
 
+    auto waiters = std::make_shared<ColourWaiters>();
+    pending_colour_ = waiters;
+    auto run_hook = [=]() { run_import_hook(waiters); };
+
     if (media_metadata_ref_checksum_ == base_.checksum() &&
         base_.media_reference().container()) {
 
@@ -2151,23 +2259,24 @@ void MediaSourceActor::build_media_streams(
             .then(
                 [=](const utility::JsonStore &media_metadata) {
                     send_stream_metadata_to_stream_actors(media_metadata);
+                    run_hook();
                 },
                 [=](const caf::error &err) mutable {
                     log_caf_error(err, spdlog::level::critical, to_string(base_.media_reference().uri()));
+                    run_hook();
                 });
 
     } else {
 
-        // we need to (re)fetch the media metadata
         mail(media_metadata::get_metadata_atom_v)
             .request(actor_cast<caf::actor>(this), infinite)
             .then(
                 [=](const bool) mutable {
-                    anon_mail(media_hook::get_media_hook_atom_v).send(this);
+                    run_hook();
                 },
                 [=](const caf::error &err) mutable {
                     log_caf_error(err, spdlog::level::critical, to_string(base_.media_reference().uri()));
-                    anon_mail(media_hook::get_media_hook_atom_v).send(this);
+                    run_hook();
                 });
     }
 

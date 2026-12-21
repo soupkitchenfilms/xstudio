@@ -42,6 +42,8 @@ MediaHookWorkerActor::MediaHookWorkerActor(caf::actor_config &cfg)
                     *sys, pm, plugin_manager::spawn_plugin_atom_v, i.uuid_);
                 link_to(actor);
                 hooks_.push_back(actor);
+                if (i.uuid_ == Uuid("7b1c0d2e-5a4f-4c3b-9e8d-0f1a2b3c4d5e"))
+                    local_copy_hook_ = actor;
             }
         }
     }
@@ -50,6 +52,14 @@ MediaHookWorkerActor::MediaHookWorkerActor(caf::actor_config &cfg)
 
     behavior_.assign(
         [=](xstudio::broadcast::broadcast_down_atom, const caf::actor_addr &) {},
+
+        [=](gather_media_sources_atom atom, const caf::actor &media) -> result<UuidActor> {
+            if (!local_copy_hook_)
+                return UuidActor{};
+            auto rp = make_response_promise<UuidActor>();
+            rp.delegate(media, atom, local_copy_hook_);
+            return rp;
+        },
 
         [=](gather_media_sources_atom,
             const caf::actor &media_actor,
@@ -174,33 +184,20 @@ MediaHookWorkerActor::MediaHookWorkerActor(caf::actor_config &cfg)
                                         jsn)
                                         .then(
                                             [=](std::vector<utility::JsonStore> cr) mutable {
-                                                // merge Stores.
-                                                JsonStore c(nlohmann::json::object());
-                                                for (const auto &i : cr) {
-                                                    if (not i.is_null())
-                                                        c.update(i);
+                                                JsonStore updated = jsn;
+                                                for (const auto &contribution : cr) {
+                                                    if (contribution.empty() || contribution == jsn)
+                                                        continue;
+                                                    updated.update(contribution, true);
+                                                    if (contribution.contains("colour_pipeline"))
+                                                        updated["colour_pipeline"] =
+                                                            contribution.at("colour_pipeline");
                                                 }
-
-                                                // push to source.
-                                                if (not c.is_null()) {
-                                                    anon_mail(json_store::merge_json_atom_v, c)
-                                                        .send(media_source);
-                                                    if (c.count("colour_pipeline")) {
-                                                        if (c["colour_pipeline"].is_null())
-                                                            spdlog::error(
-                                                                "{} {}",
-                                                                __PRETTY_FUNCTION__,
-                                                                c["colour_pipeline"].dump(2));
-                                                        anon_mail(
-                                                            colour_pipeline::
-                                                                set_colour_pipe_params_atom_v,
-                                                            utility::JsonStore(
-                                                                c["colour_pipeline"]))
-                                                            .send(media_source);
-                                                    }
-                                                }
-
-                                                rp.deliver(true);
+                                                if (updated == jsn)
+                                                    rp.deliver(true);
+                                                else
+                                                    rp.delegate(media_source, merge_json_atom_v,
+                                                                jsn, updated);
                                             },
                                             [=](error &err) mutable {
                                                 rp.deliver(std::move(err));
@@ -381,6 +378,10 @@ GlobalMediaHookActor::GlobalMediaHookActor(caf::actor_config &cfg)
                     },
                     [=](const error &err) mutable { rp.deliver(err); });
             return rp;
+        },
+
+        [=](gather_media_sources_atom atom, const caf::actor &media) {
+            return mail(atom, media).delegate(pool);
         },
 
         [=](gather_media_sources_atom,

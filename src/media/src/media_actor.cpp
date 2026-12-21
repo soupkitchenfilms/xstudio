@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
+#include <cstdlib>
+
 #include <caf/policy/select_all.hpp>
 #include <caf/actor_registry.hpp>
 
@@ -147,6 +149,69 @@ caf::message_handler MediaActor::default_event_handler() {
     };
 }
 
+void MediaActor::gather_local_copy(
+    caf::typed_response_promise<UuidActor> rp, const caf::actor &copy_hook) {
+    const auto selected = base_.current(MT_IMAGE);
+    const auto it = media_sources_.find(selected);
+    if (it == media_sources_.end())
+        return rp.deliver(UuidActor{});
+
+    auto &requests = local_copy_requests_[selected];
+    requests.push_back(rp);
+    if (requests.size() > 1)
+        return;
+
+    auto finish = [=](const UuidActor &copy) {
+        for (auto &request : local_copy_requests_.at(selected))
+            request.deliver(copy);
+        local_copy_requests_.erase(selected);
+    };
+    auto fail = [=](const error &err) {
+        for (auto &request : local_copy_requests_.at(selected))
+            request.deliver(err);
+        local_copy_requests_.erase(selected);
+    };
+    auto source = it->second;
+    mail(get_media_source_names_atom_v)
+        .request(caf::actor_cast<caf::actor>(this), infinite)
+        .then(
+            [=](const std::vector<std::pair<Uuid, std::string>> &names) {
+                if (base_.current(MT_IMAGE) != selected ||
+                    std::any_of(names.begin(), names.end(), [](const auto &entry) {
+                        return entry.second == "SSD";
+                    }))
+                    return finish({});
+                mail(media_hook::gather_media_sources_atom_v, copy_hook,
+                     caf::actor_cast<caf::actor>(this))
+                    .request(source, infinite)
+                    .then([=](const UuidUuidActor &copy) { finish(copy.second); }, fail);
+            },
+            fail);
+}
+
+bool MediaActor::set_current_source(const Uuid &uuid, const MediaType media_type) {
+    auto result = base_.set_current(uuid, media_type);
+    try {
+        if (result) {
+            base_.send_changed();
+            anon_mail(media_display_info_atom_v).send(this);
+            mail(
+                utility::event_atom_v,
+                current_media_source_atom_v,
+                UuidActor(
+                    base_.current(media_type),
+                    media_sources_.at(base_.current(media_type))),
+                media_type)
+                .send(base_.event_group());
+        }
+    } catch (const std::exception &err) {
+        spdlog::warn("{} {}", __PRETTY_FUNCTION__, err.what());
+        result = false;
+    }
+
+    return result;
+}
+
 caf::message_handler MediaActor::message_handler() {
     return caf::message_handler{
         [=](xstudio::broadcast::broadcast_down_atom, const caf::actor_addr &) {},
@@ -288,6 +353,41 @@ caf::message_handler MediaActor::message_handler() {
             }
 
             return rp;
+        },
+
+        [=](media_hook::gather_media_sources_atom,
+            const caf::actor &copy_hook) -> result<UuidActor> {
+            auto rp = make_response_promise<UuidActor>();
+            if (media_sources_.count(base_.current(MT_IMAGE))) {
+                gather_local_copy(rp, copy_hook);
+            } else {
+                mail(playhead::media_source_atom_v, MT_IMAGE)
+                    .request(caf::actor_cast<caf::actor>(this), infinite)
+                    .then([=](bool) mutable { gather_local_copy(rp, copy_hook); },
+                          [=](const error &err) mutable { rp.deliver(err); });
+            }
+            return rp;
+        },
+
+        [=](media_hook::gather_media_sources_atom, const UuidUuidActor &copy) -> bool {
+            if (base_.current(MT_IMAGE) != copy.first ||
+                !media_sources_.count(copy.first) || !copy.second.actor() ||
+                media_sources_.at(copy.first) != current_sender())
+                return false;
+
+            const auto &source = copy.second;
+            media_sources_[source.uuid()] = source.actor();
+            base_.add_media_source(source.uuid());
+            link_to(source.actor());
+            join_event_group(this, source.actor());
+            mail(utility::parent_atom_v, UuidActor(base_.uuid(), this)).send(source.actor());
+            mail(utility::event_atom_v, add_media_source_atom_v, UuidActorVector{source})
+                .send(base_.event_group());
+            base_.send_changed();
+            const char *prefer = std::getenv("XSTUDIO_SKF_PREFER_SSD");
+            if (!prefer || std::string(prefer) != "0")
+                set_current_source(source.uuid(), MT_IMAGE);
+            return true;
         },
 
         [=](add_media_source_atom, const UuidActor &source_media) -> result<Uuid> {
@@ -578,28 +678,7 @@ caf::message_handler MediaActor::message_handler() {
         },
 
         [=](current_media_source_atom, const Uuid &uuid, const MediaType media_type) -> bool {
-            auto result = base_.set_current(uuid, media_type);
-            // might need this when adding initial media source ?
-            // do we need to specify which media type is changing ?
-            try {
-                if (result) {
-                    base_.send_changed();
-                    anon_mail(media_display_info_atom_v).send(this);
-                    mail(
-                        utility::event_atom_v,
-                        current_media_source_atom_v,
-                        UuidActor(
-                            base_.current(media_type),
-                            media_sources_.at(base_.current(media_type))),
-                        media_type)
-                        .send(base_.event_group());
-                }
-            } catch (const std::exception &err) {
-                spdlog::warn("{} {}", __PRETTY_FUNCTION__, err.what());
-                result = false;
-            }
-
-            return result;
+            return set_current_source(uuid, media_type);
         },
 
         [=](media::rotation_atom, const float r) -> result<bool> {

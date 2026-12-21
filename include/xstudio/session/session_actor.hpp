@@ -99,6 +99,10 @@ class SessionActor : public caf::event_based_actor {
         const caf::actor &media,
         const utility::FrameRate &media_rate,
         utility::UuidActorVector &sources);
+    void gather_local_copy(
+        caf::typed_response_promise<utility::UuidActorVector> rp,
+        const caf::actor &media,
+        utility::UuidActorVector sources);
     void gather_media_sources_add_media(
         caf::typed_response_promise<utility::UuidActorVector> &rp,
         const caf::actor &media,

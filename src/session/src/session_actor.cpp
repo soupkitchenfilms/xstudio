@@ -2624,6 +2624,27 @@ void SessionActor::gather_media_sources_data_source(
     }
 }
 
+void SessionActor::gather_local_copy(
+    caf::typed_response_promise<utility::UuidActorVector> rp,
+    const caf::actor &media,
+    utility::UuidActorVector sources) {
+    auto hook = system().registry().template get<caf::actor>(media_hook_registry);
+    if (!hook)
+        return rp.deliver(sources);
+    mail(media_hook::gather_media_sources_atom_v, media)
+        .request(hook, infinite)
+        .then(
+            [=](const UuidActor &copy) mutable {
+                if (copy.actor())
+                    sources.push_back(copy);
+                rp.deliver(sources);
+            },
+            [=](const caf::error &err) mutable {
+                log_caf_error(err);
+                rp.deliver(sources);
+            });
+}
+
 void SessionActor::gather_media_sources_add_media(
     caf::typed_response_promise<utility::UuidActorVector> &rp,
     const caf::actor &media,
@@ -2636,7 +2657,7 @@ void SessionActor::gather_media_sources_add_media(
 
     // prune and kill.. then add.
     if (sources.empty())
-        return rp.deliver(sources);
+        return gather_local_copy(rp, media, sources);
 
     mail(media::get_media_source_names_atom_v)
         .request(media, infinite)
@@ -2673,28 +2694,7 @@ void SessionActor::gather_media_sources_add_media(
                                 .request(media, infinite)
                                 .then(
                                     [=](const bool) mutable {
-                                        // SKF 0018: a media hook that gathered a
-                                        // source named "SSD" (a valid copy in the
-                                        // shared localise store) wants it current —
-                                        // the hook's preferred_source out-param is
-                                        // dropped on this path, so honour the name.
-                                        static const bool prefer_ssd = [] {
-                                            const char *e = getenv("XSTUDIO_SKF_PREFER_SSD");
-                                            return !(e && std::string(e) == "0");
-                                        }();
-                                        if (prefer_ssd) {
-                                            for (const auto &i : details) {
-                                                if (i.name_ == "SSD") {
-                                                    anon_mail(
-                                                        media::current_media_source_atom_v,
-                                                        i.uuid_,
-                                                        media::MT_IMAGE)
-                                                        .send(media);
-                                                    break;
-                                                }
-                                            }
-                                        }
-                                        rp.deliver(deduped_sources);
+                                        gather_local_copy(rp, media, deduped_sources);
                                     },
                                     [=](const caf::error &err) mutable {
                                         log_caf_error(err);

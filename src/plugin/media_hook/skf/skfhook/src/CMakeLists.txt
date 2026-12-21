@@ -1,4 +1,7 @@
+find_package(OpenColorIO CONFIG REQUIRED)
+
 SET(LINK_DEPS
+	OpenColorIO::OpenColorIO
 	xstudio::media_hook
 	xstudio::utility
 	xstudio::module

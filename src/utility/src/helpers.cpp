@@ -6,7 +6,9 @@
 #include <pwd.h>
 #include <sys/types.h>
 #endif
+#include <chrono>
 #include <filesystem>
+#include <memory>
 #include <limits>
 #include <regex>
 #include <set>
@@ -685,25 +687,47 @@ std::vector<caf::uri> xstudio::utility::uri_subfolders(const caf::uri parent_uri
 }
 
 namespace {
-// SKF patch 2026-07-17: a single frame of an image sequence expands to the
-// whole on-disk sequence (upstream returns the bare file -> loads a still).
-// Scans the file's directory, collapses it into sequences, and returns the
-// sequence containing this frame. Non-sequence files (movies, lone stills,
-// unnumbered names) fall back to the bare, frameless item.
+std::shared_ptr<const std::vector<UriSequence>> directory_sequences(const fs::path &dir) {
+    static std::mutex mx;
+    static fs::path cached_dir;
+    static fs::file_time_type cached_time;
+    static std::chrono::steady_clock::time_point expires;
+    static std::shared_ptr<const std::vector<UriSequence>> cached;
+    const auto stamp = fs::last_write_time(dir);
+    {
+        std::lock_guard lock(mx);
+        if (cached && dir == cached_dir && stamp == cached_time &&
+            std::chrono::steady_clock::now() < expires)
+            return cached;
+    }
+    std::vector<std::string> files;
+    for (const auto &entry : fs::directory_iterator(dir)) {
+        std::error_code ec;
+        if (entry.is_regular_file(ec))
+            files.push_back(entry.path().string());
+    }
+    auto items = std::make_shared<const std::vector<UriSequence>>(uri_from_file_list(files));
+    if (fs::last_write_time(dir) == stamp) {
+        std::lock_guard lock(mx);
+        cached_dir = dir;
+        cached_time = stamp;
+        expires = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        cached = items;
+    }
+    return items;
+}
+
 std::vector<std::pair<caf::uri, xstudio::utility::FrameList>>
 expand_frame_to_sequence(const fs::path &p, const std::string &path) {
     using namespace xstudio::utility;
     std::vector<std::pair<caf::uri, FrameList>> items;
+    if (p.filename().string().find_first_of("0123456789") == std::string::npos)
+        return {{posix_path_to_uri(path), FrameList()}};
     try {
         const auto absolute = fs::absolute(p);
         const auto selected = absolute.lexically_normal().string();
-        std::vector<std::string> files;
-        for (const auto &entry : fs::directory_iterator(absolute.parent_path())) {
-            std::error_code ec;
-            if (entry.is_regular_file(ec))
-                files.push_back(entry.path().string());
-        }
-        for (const auto &item : uri_from_file_list(files)) {
+        const auto sequences = directory_sequences(absolute.parent_path());
+        for (const auto &item : *sequences) {
             if (item.second.empty())
                 continue;
             const auto pattern = uri_to_posix_path(item.first);
