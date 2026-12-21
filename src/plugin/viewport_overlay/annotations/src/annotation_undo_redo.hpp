@@ -2,6 +2,7 @@
 #pragma once
 
 #include "annotation.hpp"
+#include "xstudio/media/media.hpp"
 
 namespace xstudio::ui::viewport {
 

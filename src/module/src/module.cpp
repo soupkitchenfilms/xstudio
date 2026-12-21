@@ -894,8 +894,10 @@ caf::message_handler Module::message_handler() {
                  }
              }
              if (listener) {
-                 if (auto actor = caf::actor_cast<caf::event_based_actor *>(self()))
-                     return actor->mail(atom, callback, uuid, context).delegate(listener);
+                 if (auto actor = caf::actor_cast<caf::event_based_actor *>(self())) {
+                     actor->mail(atom, callback, uuid, context).delegate(listener);
+                     return caf::delegated<bool>{};
+                 }
              }
              if (!press_hotkey(uuid, context, window))
                  return false;
