@@ -95,9 +95,9 @@ caf::message_handler AnnotationsCore::message_handler_extensions() {
                 try {
                     push_live_edit_to_bookmark(live_edit_data);
                 } catch (const AnnotationSaveFailed &) {
-                    // Retry on the next edit for this user.
+                    retain_failed_edit(live_edit_data);
                 }
-                bookmark_update_queue_.erase(bookmark_update_queue_.begin());
+                bookmark_update_queue_.erase(live_edit_data);
             }
         },
         [=](utility::event_atom,
@@ -106,6 +106,8 @@ caf::message_handler AnnotationsCore::message_handler_extensions() {
             try {
                 receive_annotation_data(data);
             } catch (const AnnotationSaveFailed &) {
+                auto edit = live_edit_data(data.value("user_id", utility::Uuid()));
+                retain_failed_edit(edit);
                 return;
             }
 
@@ -207,10 +209,36 @@ void AnnotationsCore::receive_annotation_data(const utility::JsonStore &d) {
     const std::string viewport_name = payload.is_null() ? "" : payload.value("viewport", "");
 
     auto &user_edit_data = live_edit_data(user_id);
-    if (!user_edit_data->pending_bookmark_id.is_null() || user_edit_data->pending_annotation) {
-        if (event == "PaintPoint" || event == "PaintEnd")
-            throw AnnotationSaveFailed{};
-        push_live_edit_to_bookmark(user_edit_data);
+    user_edit_data->client = caf::actor_cast<caf::actor>(current_sender());
+    if (event == "RecoverAnnotation") {
+        for (auto it = failed_edits_.begin(); it != failed_edits_.end();) {
+            const auto &[owner, frame, bookmark] = it->first;
+            if (owner != user_id ||
+                (payload.contains("frame") && payload.at("frame") != frame) ||
+                (payload.contains("bookmark_id") && payload.at("bookmark_id") != to_string(bookmark))) {
+                ++it;
+                continue;
+            }
+            auto &queue = it->second;
+            while (!queue.empty()) {
+                auto edit = queue.front();
+                try {
+                    if (edit->pending_bookmark_id.is_null() &&
+                        !get_bookmark_annotation(edit->edited_bookmark_id))
+                        edit->pending_bookmark_id = edit->edited_bookmark_id;
+                    push_live_edit_to_bookmark(edit);
+                    queue.pop_front();
+                } catch (const AnnotationSaveFailed &) {
+                    report_save(edit, "AnnotationSaveFailed");
+                    break;
+                }
+            }
+            if (queue.empty())
+                it = failed_edits_.erase(it);
+            else
+                ++it;
+        }
+        return;
     }
     if (viewport_name != "") {
         user_edit_data->viewport_name = viewport_name;
@@ -236,8 +264,7 @@ void AnnotationsCore::receive_annotation_data(const utility::JsonStore &d) {
             // fading set, which is what starts the fade.
             commit_laser_stroke(user_edit_data);
         } else {
-            broadcast_live_stroke(user_edit_data, user_id, true);
-            push_live_edit_to_bookmark(user_edit_data);
+            push_live_edit_to_bookmark(user_edit_data, true);
         }
         user_edit_data->item_type = Canvas::ItemType::None;
     } else if (event == "CaptionStartEdit") {
@@ -421,7 +448,7 @@ void AnnotationsCore::start_stroke_or_shape(
         }
     }
 
-    if (user_edit_data->live_stroke && payload.contains("id")) {
+    if (user_edit_data->live_stroke && !payload.value("id", std::string{}).empty()) {
         user_edit_data->live_stroke->set_id(payload["id"].get<std::string>());
     } else if (user_edit_data->live_laser_stroke) {
         const std::string id = payload.contains("id") ? payload["id"].get<std::string>()
@@ -951,54 +978,16 @@ media_reader::ImageBufPtr AnnotationsCore::image_under_pointer(
     return result;
 }
 
-Annotation *AnnotationsCore::modifiable_annotation(LiveEditData &user_edit_data) {
-
-    // first, check if the given bookmark is actually visible on any images that
-    // are currently on screen. If not, we return nullptr because for the purposes
-    // of undo/redo mechanism we don't want to undo/redo changes to an annotation
-    // that is (no longer) on the screen because a different frame is now being
-    // viewed
-
-    bool anno_on_screen     = false;
-    auto onscreen_image_set = get_viewport_image_set(user_edit_data->viewport_name);
-    if (!onscreen_image_set)
-        return nullptr;
-    const auto &im_idx = onscreen_image_set->layout_data()->image_draw_order_hint_;
-    for (auto &idx : im_idx) {
-        // loop over onscreen images, checking for a bookmark match
-        const auto &cim = onscreen_image_set->onscreen_image(idx);
-        for (const auto &bookmark : cim.bookmarks()) {
-            if (bookmark->detail_.uuid_ == user_edit_data->edited_bookmark_id) {
-                anno_on_screen = true;
-                break;
-            }
-        }
-        if (anno_on_screen)
-            break;
+void AnnotationsCore::remove_live_caption(LiveEditData &edit) {
+    if (!edit->live_caption)
+        return;
+    if (edit->edited_bookmark_id.is_null()) {
+        bookmark_update_queue_.erase(edit);
+        edit->live_caption.reset();
+        return;
     }
-
-    if (!anno_on_screen)
-        return nullptr;
-
-    AnnotationBasePtr existing_annotation =
-        get_bookmark_annotation(user_edit_data->edited_bookmark_id);
-
-    auto my_annotation         = dynamic_cast<const Annotation *>(existing_annotation.get());
-    Annotation *mod_annotation = my_annotation ? new Annotation(*my_annotation) : nullptr;
-
-    return mod_annotation;
-}
-
-void AnnotationsCore::remove_live_caption(LiveEditData &user_edit_data) {
-
-    Annotation *mod_annotation = modifiable_annotation(user_edit_data);
-
-    undoable_action<DeleteCaption>(
-        user_edit_data, mod_annotation, user_edit_data->live_caption->id());
-    user_edit_data->live_caption.reset();
-
-    update_bookmark_annotation(
-        user_edit_data->edited_bookmark_id, AnnotationBasePtr(mod_annotation), false);
+    edit->delete_caption = true;
+    push_live_edit_to_bookmark(edit);
 }
 
 void AnnotationsCore::push_live_caption_to_note(LiveEditData &user_edit_data) {
@@ -1039,7 +1028,7 @@ void AnnotationsCore::pick_image_to_annotate(
         user_edit_data->annotated_image = img;
     }
 
-    // see long note in push_live_edit_to_bookmark
+    // A new bookmark can take a frame update to reach the viewport.
     if (img.frame_id() == user_edit_data->fresh_bookmark_frame_id) {
         user_edit_data->edited_bookmark_id = user_edit_data->fresh_bookmark_id;
     } else {
@@ -1259,11 +1248,10 @@ void AnnotationsCore::images_going_on_screen(
     bool images_went_off_the_screen = false;
     auto p                          = live_edit_data_.begin();
     while (p != live_edit_data_.end()) {
-        // Keep entries that still own an in-progress or fading laser stroke —
+        // Keep entries that still own an in-progress or fading laser stroke -
         // they are viewport overlays unrelated to the annotated image, and
         // must outlive frame changes until fully faded.
         if (p->second->viewport_name == viewport_name &&
-            p->second->pending_bookmark_id.is_null() && !p->second->pending_annotation &&
             !p->second->live_laser_stroke &&
             p->second->laser_strokes.empty()) {
             bool still_on_screen = false;
@@ -1350,47 +1338,53 @@ void AnnotationsCore::undo(LiveEditData &user_edit_data) {
         user_edit_data->live_caption.reset();
     }
 
-    // get the bookmark id for the next undo-able event in the undo/redo history
-    const utility::Uuid bookmark_for_undo_id =
-        undo_redo_impl_.get_bookmark_id_for_next_undo(user_edit_data->user_id);
-
-    Annotation *mod_annotation = modifiable_annotation(user_edit_data);
-
-    if (undo_redo_impl_.undo(user_edit_data->user_id, &mod_annotation)) {
-
-        AnnotationBasePtr modified_annotation(mod_annotation);
-        update_bookmark_annotation(bookmark_for_undo_id, modified_annotation, false);
-
-        current_edited_annotation_uuid_ = bookmark_for_undo_id;
-        broadcast_committed_annotation(
-            modified_annotation, bookmark_for_undo_id, user_edit_data->annotated_image);
-
-    } else {
-
-        delete mod_annotation;
-    }
+    apply_history(user_edit_data, false);
 }
 
-
 void AnnotationsCore::redo(LiveEditData &user_edit_data) {
-    // get the bookmark id for the next undo-able event in the undo/redo history
-    const utility::Uuid bookmark_for_undo_id =
-        undo_redo_impl_.get_bookmark_id_for_next_redo(user_edit_data->user_id);
+    apply_history(user_edit_data, true);
+}
 
-    Annotation *mod_annotation = modifiable_annotation(user_edit_data);
-
-    if (undo_redo_impl_.redo(user_edit_data->user_id, &mod_annotation)) {
-
-        AnnotationBasePtr modified_annotation(mod_annotation);
-        update_bookmark_annotation(bookmark_for_undo_id, modified_annotation, false);
-
-        current_edited_annotation_uuid_ = bookmark_for_undo_id;
-        broadcast_committed_annotation(
-            modified_annotation, bookmark_for_undo_id, user_edit_data->annotated_image);
-
-    } else {
-
-        delete mod_annotation;
+void AnnotationsCore::apply_history(LiveEditData &edit, bool redo) {
+    const auto user = edit->user_id;
+    const auto id = redo ? undo_redo_impl_.get_bookmark_id_for_next_redo(user)
+                         : undo_redo_impl_.get_bookmark_id_for_next_undo(user);
+    if (id.is_null())
+        return;
+    auto expected = get_bookmark_annotation(id);
+    auto existing = dynamic_cast<const Annotation *>(expected.get());
+    Annotation *modified = existing ? new Annotation(*existing) : nullptr;
+    AnnotationBasePtr accepted;
+    media_reader::ImageBufPtr image;
+    const auto visible = [&](const media::AVFrameID &frame) {
+        auto set = get_viewport_image_set(edit->viewport_name);
+        if (set) {
+            for (int i = 0; i < set->num_onscreen_images(); ++i) {
+                const auto &im = set->onscreen_image(i);
+                if (im && im.frame_id().media_uuid() == frame.media_uuid() &&
+                    im.frame_id().frame() == frame.frame() && im.frame_id().key() == frame.key()) {
+                    image = im;
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+    const bool saved = undo_redo_impl_.apply(user, redo, &modified, visible, [&](bool removed) {
+        if (removed) {
+            // The next stroke must not edit the bookmark just removed.
+            if (edit->fresh_bookmark_id == id)
+                edit->fresh_bookmark_id = {};
+            return true;
+        }
+        accepted.reset(modified);
+        modified = nullptr;
+        return replace_bookmark_annotation(id, expected, accepted);
+    });
+    delete modified;
+    if (saved) {
+        current_edited_annotation_uuid_ = id;
+        broadcast_committed_annotation(accepted, id, image);
     }
 }
 
@@ -1611,6 +1605,7 @@ void AnnotationsCore::broadcast_committed_annotation(
     std::vector<bookmark::AnnotationBasePtr> annotations;
     std::vector<int> image_indices;
     bool edited_found = false;
+    bool frame_present = false;
 
     const media_reader::ImageBufDisplaySetPtr *images = streaming_images();
     if (!images && !anno) {
@@ -1627,6 +1622,12 @@ void AnnotationsCore::broadcast_committed_annotation(
         const int n = (*images)->num_onscreen_images();
         for (int i = 0; i < n; ++i) {
             const auto &im = (*images)->onscreen_image(i);
+            if (im && annotated_image && im.frame_id().media_uuid() == annotated_image.frame_id().media_uuid() &&
+                im.frame_id().frame() == annotated_image.frame_id().frame() &&
+                im.frame_id().key() == annotated_image.frame_id().key()) {
+                frame_present = true;
+                edited_image_index = i;
+            }
             for (const auto &bookmark : im.bookmarks()) {
                 if (bookmark->detail_.uuid_ == bookmark_uuid) {
                     edited_found = true;
@@ -1647,7 +1648,10 @@ void AnnotationsCore::broadcast_committed_annotation(
     }
     // A brand-new bookmark is not attached to the images yet (queued write) -
     // its annotation must still be part of the snapshot.
-    if (!edited_found && anno) {
+    // Without a streaming viewport the fresh annotation is relayed on its own.
+    if (images && anno && annotated_image && !frame_present)
+        return;
+    if (!edited_found && anno && (frame_present || !images)) {
         annotations.push_back(anno);
         image_indices.push_back(edited_image_index);
     }
@@ -1721,16 +1725,16 @@ class CreateBookmark : public UndoableAction {
     bool redo(Annotation **annotation) override {
         if (!plugin_->make_bookmark_for_annotations(frameid_, bm_id_))
             return false;
-        if (*annotation)
-            (*annotation)->canvas().clear();
-        else
+        if (!*annotation)
             *annotation = new Annotation();
         return true;
     }
 
-    bool undo(Annotation ** /*annotation*/) override {
-        plugin_->remove_bookmark(bm_id_);
-        return true;
+    bool undo(Annotation **annotation) override {
+        if (*annotation && (*annotation)->canvas().size())
+            return true;
+        removed_bookmark = plugin_->remove_bookmark(bm_id_);
+        return removed_bookmark;
     }
 
     friend class AnnotationsCore;
@@ -1758,8 +1762,10 @@ class ClearAnnotation : public UndoableAction {
             return false;
         canvas_ = (*annotation)->canvas();
         (*annotation)->canvas().clear();
-        if (bookmark_is_empty_)
-            plugin_->remove_bookmark(bm_id_);
+        if (bookmark_is_empty_) {
+            removed_bookmark = plugin_->remove_bookmark(bm_id_);
+            return removed_bookmark;
+        }
         return true;
     }
 
@@ -1815,120 +1821,144 @@ void AnnotationsCore::clear_annotation(LiveEditData &user_edit_data) {
     bookmark::BookmarkDetail detail = get_bookmark_detail(user_edit_data->edited_bookmark_id);
     const bool bookmark_is_empty    = !(detail.note_ && !detail.note_->empty());
 
-    Annotation *mod_annotation = modifiable_annotation(user_edit_data);
-    AnnotationBasePtr anno_ptr(mod_annotation);
-
-    // Make sure we don't try to re-use this deleted annotation/bookmark
-    user_edit_data->fresh_bookmark_id = utility::Uuid();
-
-    undoable_action<ClearAnnotation>(
-        user_edit_data,
-        mod_annotation,
-        user_edit_data->annotated_image.frame_id(),
-        this,
-        user_edit_data->edited_bookmark_id,
-        bookmark_is_empty);
-
-    // for Sync plugin, broadcast new state of annotation after clear
-    broadcast_committed_annotation(
-        anno_ptr, user_edit_data->edited_bookmark_id, user_edit_data->annotated_image);
-
-    if (!bookmark_is_empty) {
-        update_bookmark_annotation(user_edit_data->edited_bookmark_id, anno_ptr, false);
-    }
-}
-
-void AnnotationsCore::save_pending_annotation(LiveEditData &user_edit_data) {
     const auto id = user_edit_data->edited_bookmark_id;
-    if (!update_bookmark_annotation(id, user_edit_data->pending_annotation, false))
-        throw AnnotationSaveFailed{};
+    auto expected = get_bookmark_annotation(id);
+    auto existing = dynamic_cast<const Annotation *>(expected.get());
+    if (!existing)
+        return;
+    auto modified = std::make_shared<Annotation>(*existing);
+    auto *ptr = modified.get();
+    auto action = std::make_unique<ClearAnnotation>(
+        user_edit_data->annotated_image.frame_id(), this, user_edit_data->edited_bookmark_id,
+        bookmark_is_empty);
+    if (!action->redo(&ptr) ||
+        (!action->removed_bookmark && !replace_bookmark_annotation(id, expected, modified))) {
+        report_save(user_edit_data, "AnnotationSaveFailed");
+        return;
+    }
+    user_edit_data->fresh_bookmark_id = {};
+    undo_redo_impl_.record(user_edit_data->user_id, id, user_edit_data->annotated_image.frame_id(), std::move(action));
     broadcast_committed_annotation(
-        user_edit_data->pending_annotation, id, user_edit_data->annotated_image);
-    user_edit_data->pending_annotation.reset();
+        bookmark_is_empty ? nullptr : modified, id, user_edit_data->annotated_image);
 }
 
-void AnnotationsCore::push_live_edit_to_bookmark(LiveEditData &user_edit_data) {
-    if (user_edit_data->pending_annotation) {
-        save_pending_annotation(user_edit_data);
+void AnnotationsCore::report_save(const LiveEditData &edit, const std::string &event) {
+    utility::JsonStore data;
+    data["event"] = event;
+    data["user_id"] = edit->user_id;
+    data["bookmark_id"] = edit->edited_bookmark_id;
+    data["media_id"] = edit->annotated_image.frame_id().media_uuid();
+    data["frame"] = to_string(edit->annotated_image.frame_id().key());
+    // Same shape as other draw events: subscribers read the details from payload.
+    data["payload"] = {
+        {"bookmark_id", data["bookmark_id"]},
+        {"media_id", data["media_id"]},
+        {"frame", data["frame"]}};
+    if (edit->client)
+        anon_mail(utility::event_atom_v, annotation_atom_v, data).send(edit->client);
+    if (draw_events_event_group_)
+        anon_mail(utility::event_atom_v, annotation_atom_v, data).send(draw_events_event_group_);
+}
+
+void AnnotationsCore::retain_failed_edit(const LiveEditData &edit) {
+    failed_edits_[{edit->user_id, to_string(edit->annotated_image.frame_id().key()),
+                   edit->edited_bookmark_id}].push_back(edit);
+    bookmark_update_queue_.erase(edit);
+    auto active = live_edit_data_.find(edit->user_id);
+    if (active != live_edit_data_.end() && active->second == edit)
+        live_edit_data_.erase(active);
+    report_save(edit, "AnnotationSaveFailed");
+    redraw_viewport();
+}
+
+void AnnotationsCore::push_live_edit_to_bookmark(LiveEditData &edit, bool finish_stroke) {
+    if ((!edit->live_stroke && !edit->live_caption) || !edit->annotated_image ||
+        edit->item_type == Canvas::ItemType::Laser ||
+        (!edit->delete_caption && edit->live_caption && edit->live_caption->text().empty()))
         return;
+    if (edit->edited_bookmark_id.is_null()) {
+        edit->pending_bookmark_id = next_bookmark_uuid_;
+        next_bookmark_uuid_ = utility::Uuid::generate();
+        edit->edited_bookmark_id = edit->pending_bookmark_id;
+    } else if (
+        edit->pending_bookmark_id.is_null() && !get_bookmark_annotation(edit->edited_bookmark_id)) {
+        // The bookmark has gone (undone, say): make it again, as recovery does.
+        edit->pending_bookmark_id = edit->edited_bookmark_id;
     }
-    if (!user_edit_data->live_stroke && !user_edit_data->live_caption)
-        return;
+    const auto id = edit->edited_bookmark_id;
+    const bool create = !edit->pending_bookmark_id.is_null();
+    if (create && !make_bookmark_for_annotations(edit->annotated_image.frame_id(), id))
+        throw AnnotationSaveFailed{};
 
-    // if there is no image (e.g. 'laser' draw mode) then we can't push the
-    // stroke onto a bookmark
-    if (!user_edit_data->annotated_image ||
-        user_edit_data->item_type == Canvas::ItemType::Laser)
-        return;
-
-    // skip empty caption
-    if (user_edit_data->live_caption && user_edit_data->live_caption->text().empty())
-        return;
-
-    bool concat = false;
-    // this will be null if we annotate a frame that doesn't already have
-    // a suitable bookmark to append our annotations onto
-    if (user_edit_data->edited_bookmark_id.is_null()) {
-
-        if (user_edit_data->pending_bookmark_id.is_null()) {
-            user_edit_data->pending_bookmark_id = next_bookmark_uuid_;
-            next_bookmark_uuid_ = utility::Uuid::generate();
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        auto expected = get_bookmark_annotation(id);
+        if (!expected)
+            break;
+        auto existing = dynamic_cast<const Annotation *>(expected.get());
+        const auto *base = expected.get();
+        if (!existing && typeid(*base) != typeid(AnnotationBase))
+            break;
+        auto modified = existing ? std::make_shared<Annotation>(*existing)
+                                 : std::make_shared<Annotation>();
+        UndoableActionPtr action;
+        if (edit->live_stroke) {
+            const auto &canvas = modified->canvas();
+            const bool present = std::any_of(canvas.begin(), canvas.end(), [&](const auto &item) {
+                const auto stroke = std::get_if<Stroke>(&item);
+                return stroke && stroke->id() == edit->live_stroke->id();
+            });
+            if (present) {
+                if (finish_stroke)
+                    broadcast_live_stroke(edit, edit->user_id, true);
+                edit->live_stroke.reset();
+                edit->pending_bookmark_id = {};
+                report_save(edit, "AnnotationSaved");
+                broadcast_committed_annotation(expected, id, edit->annotated_image);
+                return;
+            }
+            action = std::make_unique<AddStroke>(*edit->live_stroke);
+        } else if (edit->delete_caption) {
+            action = std::make_unique<DeleteCaption>(edit->live_caption->id());
+        } else {
+            action = std::make_unique<ModifyOrAddCaption>(*edit->live_caption);
         }
-        user_edit_data->edited_bookmark_id = user_edit_data->pending_bookmark_id;
-        Annotation dummy;
-        if (!undoable_action<CreateBookmark>(
-                user_edit_data,
-                &dummy,
-                user_edit_data->annotated_image.frame_id(),
-                this,
-                user_edit_data->edited_bookmark_id)) {
-            user_edit_data->edited_bookmark_id = utility::Uuid();
-            throw AnnotationSaveFailed{};
+        auto *ptr = modified.get();
+        if (!action->redo(&ptr)) {
+            if (edit->delete_caption) {
+                edit->delete_caption = false;
+                edit->live_caption.reset();
+                bookmark_update_queue_.erase(edit);
+                return;
+            }
+            break;
         }
-        user_edit_data->pending_bookmark_id = utility::Uuid();
-        concat = true;
+        if (!replace_bookmark_annotation(id, expected, modified))
+            continue;
+        if (create) {
+            auto bookmark = std::make_unique<CreateBookmark>(
+                edit->annotated_image.frame_id(), this, edit->edited_bookmark_id);
+            bookmark->concat_action_ = std::move(action);
+            action = std::move(bookmark);
+            edit->fresh_bookmark_id = id;
+            edit->fresh_bookmark_frame_id = edit->annotated_image.frame_id();
+            edit->pending_bookmark_id = {};
+        }
+        undo_redo_impl_.record(edit->user_id, id, edit->annotated_image.frame_id(), std::move(action));
+        if (finish_stroke && edit->live_stroke)
+            broadcast_live_stroke(edit, edit->user_id, true);
+        edit->live_stroke.reset();
+        if (edit->delete_caption) {
+            edit->delete_caption = false;
+            edit->live_caption.reset();
+        }
+        if (edit->live_caption)
+            edit->skip_render_caption_id = edit->live_caption->hash();
+        bookmark_update_queue_.erase(edit);
+        report_save(edit, "AnnotationSaved");
+        broadcast_committed_annotation(modified, id, edit->annotated_image);
+        return;
     }
-
-    Annotation *mod_annotation = modifiable_annotation(user_edit_data);
-
-    if (user_edit_data->live_stroke) {
-
-        if (!mod_annotation)
-            mod_annotation = new Annotation();
-
-        undoable_action<AddStroke>(
-            concat, user_edit_data, mod_annotation, *(user_edit_data->live_stroke));
-
-        user_edit_data->live_stroke.reset();
-
-    } else if (user_edit_data->live_caption) {
-
-        if (!mod_annotation)
-            mod_annotation = new Annotation();
-
-        undoable_action<ModifyOrAddCaption>(
-            concat, user_edit_data, mod_annotation, *(user_edit_data->live_caption));
-
-        user_edit_data->skip_render_caption_id = user_edit_data->live_caption->hash();
-    }
-
-    if (concat) {
-        // really awkward! We've just made a new bookmark. This will be 'broadcast'
-        // by the bookmark manager, the change is picked up by the playhead(s) and
-        // they in turn broadcast new images with the new bookmark attached. That
-        // image with the new bookmark will make it to this class pretty quickly
-        // (see 'images_going_on_screen') so that next time we enter
-        // 'pick_image_to_annotate' the NEXT stroke will be added to the correct
-        // bookmark & annotation (the one we just made here). However ... due
-        // to the async nature of this whole set-up, sometimes the bookmark
-        // hasn't made it back to us. So to get around that we make a record of
-        // the fresh bookmark and the image that it is attached to so we can check
-        // it in 'pick_image_to_annotate' on the next stroke.
-        user_edit_data->fresh_bookmark_id       = user_edit_data->edited_bookmark_id;
-        user_edit_data->fresh_bookmark_frame_id = user_edit_data->annotated_image.frame_id();
-    }
-    user_edit_data->pending_annotation.reset(mod_annotation);
-    save_pending_annotation(user_edit_data);
+    throw AnnotationSaveFailed{};
 }
 
 void AnnotationsCore::start_cursor_blink() {

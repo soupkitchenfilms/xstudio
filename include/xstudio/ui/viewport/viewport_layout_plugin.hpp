@@ -29,6 +29,10 @@ namespace xstudio::ui::viewport {
 
 class ViewportLayoutPlugin : public plugin::StandardPlugin {
   public:
+    static void set_default_layout(
+        const media_reader::ImageBufDisplaySetPtr &image_set,
+        media_reader::ImageSetLayoutData &layout_data);
+
     ViewportLayoutPlugin(caf::actor_config &cfg, const utility::JsonStore &init_settings);
 
   protected:
@@ -124,11 +128,20 @@ class ViewportLayoutPlugin : public plugin::StandardPlugin {
 
     std::map<std::string, std::map<size_t, media_reader::ImageSetLayoutDataPtr>> layouts_cache_;
 
+    uint64_t settings_generation_ = 0;
+    uint64_t request_number_ = 0;
     struct PendingLayout {
+        std::string id;
         media_reader::ImageSetLayoutDataPtr fallback;
         std::vector<LayoutDataRP> responses;
     };
     std::map<std::pair<std::string, size_t>, PendingLayout> pending_responses_;
+    // Requests past their deadline; a late Python reply is still cached.
+    struct LateLayout {
+        std::pair<std::string, size_t> key;
+        size_t image_count = 0;
+    };
+    std::map<std::string, LateLayout> late_layouts_;
 
     const bool is_python_plugin_;
 

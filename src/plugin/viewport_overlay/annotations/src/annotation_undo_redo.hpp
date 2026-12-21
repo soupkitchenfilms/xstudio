@@ -19,18 +19,15 @@ class UndoableAction {
     }
 
     bool __undo(Annotation **annotation) {
-        bool rt = false;
-        if (concat_action_)
-            rt |= concat_action_->__undo(annotation);
-        rt |= undo(annotation);
-        return rt;
+        return (!concat_action_ || concat_action_->__undo(annotation)) && undo(annotation);
     }
 
     // we can use this to chain together a number of undo/redo-ables
     // into a single undo/redo (from the user perspective)
     std::unique_ptr<UndoableAction> concat_action_;
 
-    bool needs_existing_annotation = {true};
+    bool removed_bookmark = false;
+    media::AVFrameID frame;
 };
 typedef std::unique_ptr<UndoableAction> UndoableActionPtr;
 
@@ -39,19 +36,6 @@ class UndoRedoList : public std::vector<std::pair<UndoableActionPtr, utility::Uu
     // using std::vector<std::pair<UndoableActionPtr, utility::Uuid>> = Base;
 
     UndoRedoList() { position_ = rbegin(); }
-
-    void concat_action(UndoableAction *action, const utility::Uuid bookmark_id) {
-
-        // this must be called after an add_action has just happened
-        if (!size())
-            return;
-        // get to the last concat_action_ action in the chain
-        std::unique_ptr<UndoableAction> *concat = &(back().first->concat_action_);
-        while (*concat) {
-            concat = &((*concat)->concat_action_);
-        }
-        concat->reset(action);
-    }
 
     void add_action(UndoableAction *action, const utility::Uuid bookmark_id) {
 
@@ -95,17 +79,13 @@ class UndoRedoList : public std::vector<std::pair<UndoableActionPtr, utility::Uu
     UndoableAction *get_next_redo() {
         if (position_ == rbegin())
             return nullptr;
-        position_--;
-        auto result = (*position_).first.get();
-        return result;
+        return std::prev(position_)->first.get();
     }
 
     UndoableAction *get_next_undo() {
         if (position_ == rend())
             return nullptr;
-        auto result = (*position_).first.get();
-        position_++;
-        return result;
+        return position_->first.get();
     }
 
 
@@ -118,25 +98,6 @@ class PerUserUndoRedo : private std::map<utility::Uuid, UndoRedoListPtr> {
   public:
     PerUserUndoRedo() = default;
 
-    template <typename T, typename... TT>
-    bool undoable_action(
-        const bool concat,
-        const utility::Uuid &user_id,
-        utility::Uuid bookmark_id,
-        Annotation &annotation,
-        TT &&...args) {
-
-        auto action = std::make_unique<T>(args...);
-        Annotation *a = &annotation;
-        if (!action->redo(&a))
-            return false;
-        if (concat)
-            user_undo_history(user_id).concat_action(action.release(), bookmark_id);
-        else
-            user_undo_history(user_id).add_action(action.release(), bookmark_id);
-        return true;
-    }
-
     utility::Uuid get_bookmark_id_for_next_undo(const utility::Uuid &user_id) {
         return user_undo_history(user_id).get_bookmark_id_for_next_undo();
     }
@@ -145,26 +106,28 @@ class PerUserUndoRedo : private std::map<utility::Uuid, UndoRedoListPtr> {
         return user_undo_history(user_id).get_bookmark_id_for_next_redo();
     }
 
-    bool undo(const utility::Uuid &user_id, Annotation **annotation) {
-        auto action = user_undo_history(user_id).get_next_undo();
-        if (action) {
-            if (action->__undo(annotation))
-                return true;
-            // undo failed - restore position in history
-            user_undo_history(user_id).step_forward();
-        }
-        return false;
+    void record(const utility::Uuid &user, const utility::Uuid &id,
+                const media::AVFrameID &frame, UndoableActionPtr action) {
+        action->frame = frame;
+        user_undo_history(user).add_action(action.release(), id);
     }
 
-    bool redo(const utility::Uuid &user_id, Annotation **annotation) {
-        auto action = user_undo_history(user_id).get_next_redo();
-        if (action) {
-            if (action->__redo(annotation))
-                return true;
-            // undo failed - restore position in history
-            user_undo_history(user_id).step_backward();
-        }
-        return false;
+    template <class Visible, class Save>
+    bool apply(const utility::Uuid &user, bool redo, Annotation **annotation, Visible visible, Save save) {
+        auto &history = user_undo_history(user);
+        auto action = redo ? history.get_next_redo() : history.get_next_undo();
+        if (!action || !visible(action->frame))
+            return false;
+        action->removed_bookmark = false;
+        if (!(redo ? action->__redo(annotation) : action->__undo(annotation)))
+            return false;
+        if (!save(action->removed_bookmark))
+            return false;
+        if (redo)
+            history.step_forward();
+        else
+            history.step_backward();
+        return true;
     }
 
   private:

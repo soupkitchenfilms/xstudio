@@ -187,6 +187,7 @@ class AnnotationsUI : public plugin::StandardPlugin {
     utility::Uuid toggle_active_hotkey_;
     utility::Uuid undo_hotkey_;
     utility::Uuid redo_hotkey_;
+    utility::Uuid recover_hotkey_;
     utility::Uuid clear_hotkey_;
     utility::Uuid colour_picker_hotkey_;
     utility::Uuid toggle_visibility_hotkey_;

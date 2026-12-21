@@ -122,7 +122,8 @@ class MediaSourceActor : public caf::event_based_actor {
         const utility::MediaReference &media_reference,
         const utility::Uuid &uuid = utility::Uuid(),
         const utility::JsonStore &initial_json =
-            utility::JsonStore(R"({"colour_pipeline": {}})"_json));
+            utility::JsonStore(R"({"colour_pipeline": {}})"_json),
+        bool has_sequence_timing = false);
     MediaSourceActor(
         caf::actor_config &cfg,
         const std::string &name        = "Unnamed",
@@ -187,7 +188,7 @@ class MediaSourceActor : public caf::event_based_actor {
     void send_stream_metadata_to_stream_actors(const utility::JsonStore &meta);
 
     void duplicate(caf::typed_response_promise<utility::UuidUuidActor> rp,
-                   const utility::UuidActor &destination,
+                   const utility::UuidActor &destination, const caf::uri &shared_uri = {},
                    std::function<void()> copied = {});
     void verify_local_copy(caf::typed_response_promise<utility::UuidUuidActor> rp,
                            const caf::actor &hook, const caf::actor &owner,

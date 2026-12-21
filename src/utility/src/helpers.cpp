@@ -686,6 +686,16 @@ std::vector<caf::uri> xstudio::utility::uri_subfolders(const caf::uri parent_uri
     return result;
 }
 
+bool xstudio::utility::is_numbered_image(const fs::path &path) {
+    static const std::set<std::string> extensions{
+        ".avif", ".bmp", ".cin", ".dng", ".dpx", ".exr", ".hdr", ".heic", ".iff",
+        ".j2c", ".jp2", ".jpeg", ".jpg", ".jxl", ".pbm", ".pfm", ".pgm", ".png",
+        ".pnm", ".ppm", ".psd", ".rgb", ".rgba", ".sgi", ".sxr", ".tga", ".tif",
+        ".tiff", ".tx", ".webp"};
+    return extensions.count(to_lower(path.extension().string())) &&
+           path.stem().string().find_first_of("0123456789") != std::string::npos;
+}
+
 namespace {
 std::shared_ptr<const std::vector<UriSequence>> directory_sequences(const fs::path &dir) {
     static std::mutex mx;
@@ -717,16 +727,18 @@ std::shared_ptr<const std::vector<UriSequence>> directory_sequences(const fs::pa
     return items;
 }
 
-std::vector<std::pair<caf::uri, xstudio::utility::FrameList>>
-expand_frame_to_sequence(const fs::path &p, const std::string &path) {
+UriSequence expand_frame_to_sequence(
+    const fs::path &p,
+    std::map<fs::path, std::shared_ptr<const std::vector<UriSequence>>> &directories) {
     using namespace xstudio::utility;
-    std::vector<std::pair<caf::uri, FrameList>> items;
-    if (p.filename().string().find_first_of("0123456789") == std::string::npos)
-        return {{posix_path_to_uri(path), FrameList()}};
     try {
-        const auto absolute = fs::absolute(p);
-        const auto selected = absolute.lexically_normal().string();
-        const auto sequences = directory_sequences(absolute.parent_path());
+        if (!is_numbered_image(p))
+            return {posix_path_to_uri(p.string()), FrameList()};
+        const auto absolute = fs::absolute(p).lexically_normal();
+        const auto selected = absolute.string();
+        auto &sequences = directories[absolute.parent_path()];
+        if (!sequences)
+            sequences = directory_sequences(absolute.parent_path());
         for (const auto &item : *sequences) {
             if (item.second.empty())
                 continue;
@@ -752,18 +764,27 @@ expand_frame_to_sequence(const fs::path &p, const std::string &path) {
                            (static_cast<int64_t>(frame) - group.start()) % group.step() == 0;
                 });
             if (member && fmt::format(fmt::runtime(pattern), frame) == selected) {
-                items.push_back(item);
-                break;
+                return item;
             }
         }
     } catch (const std::exception &err) {
         spdlog::warn("{} {}", __PRETTY_FUNCTION__, err.what());
     }
-    if (items.empty())
-        items.emplace_back(std::make_pair(posix_path_to_uri(path), FrameList()));
-    return items;
+    return {posix_path_to_uri(p.string()), FrameList()};
 }
 } // namespace
+
+std::vector<UriSequence> xstudio::utility::scan_selected_files(const std::vector<std::string> &paths) {
+    std::map<fs::path, std::shared_ptr<const std::vector<UriSequence>>> directories;
+    std::set<caf::uri> seen;
+    std::vector<UriSequence> result;
+    for (const auto &path : paths) {
+        auto item = expand_frame_to_sequence(path, directories);
+        if (seen.insert(item.first).second)
+            result.push_back(std::move(item));
+    }
+    return result;
+}
 
 std::vector<std::pair<caf::uri, FrameList>>
 xstudio::utility::scan_posix_path(const std::string &path, const int depth) {
@@ -810,7 +831,7 @@ xstudio::utility::scan_posix_path(const std::string &path, const int depth) {
             }
         } else if (fs::is_regular_file(p, ec)) {
             // SKF patch: expand to the containing image sequence (see above)
-            items = expand_frame_to_sequence(p, path);
+            items = scan_selected_files({path});
         } else {
 
             FrameList fl;

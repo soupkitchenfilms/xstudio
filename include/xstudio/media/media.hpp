@@ -467,6 +467,9 @@ class MediaSource : public utility::Container {
         return ref_;
     }
 
+    bool has_sequence_timing() const { return has_sequence_timing_; }
+    void set_has_sequence_timing(bool value) { has_sequence_timing_ = value; }
+
     void set_media_reference(const utility::MediaReference &ref);
 
     [[nodiscard]] std::string reader() const { return reader_; }
@@ -521,6 +524,7 @@ class MediaSource : public utility::Container {
 
   private:
     utility::MediaReference ref_;
+    bool has_sequence_timing_ = false;
     Imath::M44f transform_ = {Imath::M44f()};
 
     PartialSeqBehaviour partial_seq_behaviour_ = {PS_COLLAPSE_TO_ON_DISK_FRAMES};

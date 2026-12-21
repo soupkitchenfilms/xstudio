@@ -457,17 +457,6 @@ caf::message_handler PlaylistActor::message_handler() {
             const std::string &name,
             const caf::uri &uri,
             const utility::Uuid &uuid_before) {
-            if (uri.scheme() == "file") {
-                const auto path = uri_to_posix_path(uri);
-                std::error_code ec;
-                if (fs::is_regular_file(path, ec)) {
-                    const auto items = scan_posix_path(path);
-                    if (items.size() == 1 && !items.front().second.empty())
-                        return mail(add_media_atom_v, name, items.front().first,
-                                    items.front().second, uuid_before)
-                            .delegate(actor_cast<caf::actor>(this));
-                }
-            }
             return mail(add_media_atom_v, name, uri, FrameList(), uuid_before)
                 .delegate(actor_cast<caf::actor>(this));
         },

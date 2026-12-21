@@ -448,6 +448,10 @@ void AnnotationsUI::register_hotkeys() {
         false,
         "Drawing Tools");
 
+    recover_hotkey_ = register_hotkey(
+        int('R'), ui::ControlModifier | ui::ShiftModifier, "Recover annotation",
+        "Save retained edits on their original frames.", false, "Drawing Tools");
+
     clear_hotkey_ = register_hotkey(
         int('D'),
         ui::ControlModifier,
@@ -484,6 +488,8 @@ bool AnnotationsUI::hotkey_pressed(
         undo(context);
     } else if (hotkey_uuid == redo_hotkey_ && current_tool() != None) {
         redo(context);
+    } else if (hotkey_uuid == recover_hotkey_) {
+        send_event("RecoverAnnotation", {});
     } else if (hotkey_uuid == clear_hotkey_ && current_tool() != None) {
         clear_annotation(context);
     } else if (
@@ -527,7 +533,7 @@ void AnnotationsUI::send_event(const std::string &event, const utility::JsonStor
 
     if (core_plugin_) {
 
-        anon_mail(utility::event_atom_v, ui::viewport::annotation_atom_v, d).send(core_plugin_);
+        mail(utility::event_atom_v, ui::viewport::annotation_atom_v, d).send(core_plugin_);
     } else {
 
         anon_mail(utility::event_atom_v, ui::viewport::annotation_atom_v, d, 0)
@@ -934,6 +940,16 @@ caf::message_handler AnnotationsUI::message_handler_extensions() {
             // this message is sent when the user finishes a laser bruish stroke
         },
         [=](utility::event_atom) {},
+        [=](utility::event_atom, ui::viewport::annotation_atom, const utility::JsonStore &data) {
+            if (data.value("event", "") == "AnnotationSaveFailed") {
+                const auto message = fmt::format(
+                    "Could not save frame {} to bookmark {}. Use the Recover annotation "
+                    "shortcut to retry on the original frame.",
+                    data.at("frame").get<std::string>(), data.at("bookmark_id").get<std::string>());
+                anon_mail(ui::show_message_box_atom_v, std::string("Annotation save failed"),
+                          message, true, 0).send(system().registry().get<caf::actor>(studio_registry));
+            }
+        },
         [=](utility::event_atom,
             ui::viewport::annotation_atom,
             const utility::JsonStore &payload,
@@ -950,7 +966,7 @@ caf::message_handler AnnotationsUI::message_handler_extensions() {
                     system().registry().template get<caf::actor>("ANNOTATIONS_CORE_PLUGIN");
             }
             if (core_plugin_) {
-                anon_mail(utility::event_atom_v, ui::viewport::annotation_atom_v, payload)
+                mail(utility::event_atom_v, ui::viewport::annotation_atom_v, payload)
                     .send(core_plugin_);
             } else {
                 anon_mail(

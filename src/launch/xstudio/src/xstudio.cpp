@@ -70,6 +70,7 @@ CAF_PUSH_WARNINGS
 #include <QOpenGLFunctions>
 #include <QEvent>
 #include <QFileOpenEvent>
+#include <QTimer>
 CAF_POP_WARNINGS
 
 #include "xstudio/ui/qml/studio_ui.hpp" //NOLINT
@@ -184,70 +185,25 @@ void xstudioQtMessageHandler(
 #ifdef __APPLE__
 class MacApplication : public QApplication {
 public:
-    MacApplication(int &argc, char **argv) : QApplication(argc, argv),
-                                             system{CafActorSystem::system()} {}
+    MacApplication(int &argc, char **argv) : QApplication(argc, argv) {
+        timer_.setSingleShot(true);
+        connect(&timer_, &QTimer::timeout, this, [this] { load_files(); });
+    }
 
   protected:
     bool event(QEvent *event) override {
-        if (event->type() == QEvent::FileOpen) {
-            auto *openEvent = static_cast<QFileOpenEvent *>(event);
-            if (openEvent) {
-                try {
-                    scoped_actor self{system};
-
-                    const auto &glob_reg = system.registry().template
-                        get<caf::actor>(global_registry);
-                    auto session = request_receive<caf::actor>(
-                        *self, glob_reg, session::session_atom_v);
-
-                    // Get the playlist to push media to.
-                    auto playlist = request_receive<caf::actor>(
-                        *self, session, session::get_push_playlist_atom_v);
-
-                    // Add this media to the playlist
-                    const auto path    = fs::path(openEvent->file().toStdString());
-                    auto filename_stem = path.stem().string();
-                    const auto dotpos  = filename_stem.find(".");
-                    if (dotpos && dotpos != std::string::npos) {
-                        filename_stem = std::string(filename_stem, 0, dotpos);
-                    }
-
-                    auto uri = caf::uri_builder()
-                        .scheme("file")
-                        .host("localhost")
-                        .path(path.string()).make();
-
-                    auto media_ua = request_receive<UuidActor>(
-                        *self, playlist,
-                        playlist::add_media_atom_v, filename_stem, uri, utility::Uuid());
-
-                    // Select the newly added media
-                    auto playhead_selection_actor =
-                        request_receive<caf::actor>(
-                            *self, playlist, playlist::selection_actor_atom_v);
-                    auto selection = UuidVector{media_ua.uuid()};
-                    anon_mail(playlist::select_media_atom_v, selection)
-                        .send(playhead_selection_actor);
-
-                    // Make sure the playlist is the active and viewed container
-                    anon_mail(session::active_media_container_atom_v, playlist)
-                        .send(session);
-                    anon_mail(session::viewport_active_media_container_atom_v, playlist)
-                        .send(session);
-
-                } catch (const std::exception &e) {
-                    spdlog::error("A Failed to load media '{}'", e.what());
-                    return QApplication::event(event);
-                }
-            }
-
-            return true;
-        }
-        return QApplication::event(event);
+        if (event->type() != QEvent::FileOpen)
+            return QApplication::event(event);
+        paths_.push_back(static_cast<QFileOpenEvent *>(event)->file().toStdString());
+        timer_.start(50);
+        return true;
     }
 
   private:
-    actor_system &system;
+    void load_files();
+    QTimer timer_;
+    std::vector<std::string> paths_;
+    caf::actor loader_;
 };
 #endif
 
@@ -460,6 +416,23 @@ class LoaderActor : public caf::event_based_actor {
                     in_frame,
                     out_frame);
             },
+#ifdef __APPLE__
+            [=](const std::vector<std::string> &paths) {
+                try {
+                    scoped_actor self{home_system()};
+                    const auto global = system().registry().get<caf::actor>(global_registry);
+                    const auto session = request_receive<caf::actor>(
+                        *self, global, session::session_atom_v);
+                    const auto playlist = request_receive<caf::actor>(
+                        *self, session, session::get_push_playlist_atom_v);
+                    send_media({}, session, playlist, JsonStore(paths), false, "", false, {}, {}, true);
+                    anon_mail(session::active_media_container_atom_v, playlist).send(session);
+                    anon_mail(session::viewport_active_media_container_atom_v, playlist).send(session);
+                } catch (const std::exception &error) {
+                    spdlog::error("Failed to open files: {}", error.what());
+                }
+            },
+#endif
             [=](bool) -> bool {
                 // this message is used to wait until the LoaderActor is idle
                 return true;
@@ -478,10 +451,20 @@ class LoaderActor : public caf::event_based_actor {
         const std::string compare_mode,
         const bool open_quick_view,
         const utility::JsonStore in_frame,
-        const utility::JsonStore out_frame);
+        const utility::JsonStore out_frame,
+        bool discover_siblings = false);
 
     caf::behavior behavior_;
 };
+
+#ifdef __APPLE__
+void MacApplication::load_files() {
+    if (!loader_)
+        loader_ = CafActorSystem::system().spawn<LoaderActor>();
+    anon_mail(std::move(paths_)).send(loader_);
+    paths_.clear();
+}
+#endif
 
 void LoaderActor::send_media(
     caf::actor plugin_manager,
@@ -492,7 +475,8 @@ void LoaderActor::send_media(
     const std::string compare_mode,
     const bool open_quick_view,
     const utility::JsonStore in_frame,
-    const utility::JsonStore out_frame) {
+    const utility::JsonStore out_frame,
+    bool discover_siblings) {
 
     scoped_actor self{home_system()};
 
@@ -550,7 +534,10 @@ void LoaderActor::send_media(
                         uri_fl.insert(uri_fl.end(), items.begin(), items.end());
                         continue;
                     } else if (fs::is_regular_file(_p)) {
-                        files.push_back(_p);
+                        if (discover_siblings || media.size() == 1 || is_numbered_image(_p))
+                            files.push_back(_p);
+                        else
+                            uri_fl.emplace_back(posix_path_to_uri(_p), FrameList());
                         continue;
                     }
 
@@ -577,8 +564,8 @@ void LoaderActor::send_media(
     }
 
     if (not files.empty()) {
-        auto file_items = files.size() == 1 ? scan_posix_path(files.front())
-                                            : uri_from_file_list(files);
+        auto file_items = (discover_siblings || media.size() == 1)
+                              ? scan_selected_files(files) : uri_from_file_list(files);
         uri_fl.insert(uri_fl.end(), file_items.begin(), file_items.end());
     }
 

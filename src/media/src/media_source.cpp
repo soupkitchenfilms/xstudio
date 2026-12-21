@@ -13,6 +13,7 @@ MediaSource::MediaSource(const JsonStore &jsn)
     : utility::Container(static_cast<JsonStore>(jsn["container"])), ref_(jsn["media_ref"]) {
 
     reader_ = jsn["reader"];
+    has_sequence_timing_ = jsn.value("has_sequence_timing", false);
 
     size_     = jsn.value("size", 0);
     checksum_ = jsn.value("checksum", "");
@@ -67,6 +68,8 @@ JsonStore MediaSource::serialise() const {
     jsn["media_ref"] = ref_.serialise();
 
     jsn["reader"] = reader_;
+    if (has_sequence_timing_)
+        jsn["has_sequence_timing"] = true;
 
     jsn["size"]     = size_;
     jsn["checksum"] = checksum_;

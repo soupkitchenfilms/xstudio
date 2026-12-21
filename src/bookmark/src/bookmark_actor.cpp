@@ -282,6 +282,15 @@ caf::message_handler BookmarkActor::message_handler() {
             return true;
         },
 
+        [=](add_annotation_atom, AnnotationBasePtr expected, AnnotationBasePtr replacement) -> bool {
+            if (base_.annotation_ != expected)
+                return false;
+            base_.annotation_ = replacement;
+            mail(utility::event_atom_v, bookmark_change_atom_v, base_.uuid())
+                .send(base_.event_group());
+            return true;
+        },
+
         [=](add_annotation_atom, const utility::JsonStore &anno_data) -> bool {
             build_annotation_via_plugin(anno_data);
             return true;

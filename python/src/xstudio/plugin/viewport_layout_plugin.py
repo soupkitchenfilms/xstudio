@@ -101,17 +101,14 @@ class ViewportLayoutPlugin(PluginBase):
 
         if len(args) == 4 and type(args[0]) == viewport_layout_atom and\
             type(args[1]) == str and type(args[2]) == JsonStore:
-            layout = self.do_layout(args[1], json.loads(str(args[2])))
-            j = {
-                "transforms": layout[0],
-                "image_draw_order": layout[1],
-                "layout_aspect_ratio": layout[2],
-                "hash": args[3]
+            try:
+                layout = self.do_layout(args[1], json.loads(str(args[2])))
+                data = {
+                    "transforms": layout[0],
+                    "image_draw_order": layout[1],
+                    "layout_aspect_ratio": layout[2],
                 }
-            # horrible. The has is an int64 ... JsonStore won't convert.
-            j = json.loads(json.dumps(j))
-            self.connection.send(
-                self.remote,
-                viewport_layout_atom(),
-                args[1],
-                JsonStore(j))
+                reply = JsonStore(json.loads(json.dumps(data, allow_nan=False)))
+            except Exception:
+                reply = JsonStore()
+            self.connection.send(self.remote, viewport_layout_atom(), args[3], reply)

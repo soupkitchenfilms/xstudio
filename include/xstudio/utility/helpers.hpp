@@ -464,6 +464,9 @@ inline bool are_same(float a, float b, int decimals) {
     return std::abs(a - b) < (1.0 / std::pow(10, decimals));
 }
 
+bool is_numbered_image(const std::filesystem::path &path);
+std::vector<std::pair<caf::uri, FrameList>> scan_selected_files(const std::vector<std::string> &paths);
+
 std::vector<std::pair<caf::uri, FrameList>>
 scan_posix_path(const std::string &path, const int depth = -1);
 

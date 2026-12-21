@@ -148,12 +148,14 @@ MediaSourceActor::MediaSourceActor(
     const std::string &reader,
     const utility::MediaReference &media_reference,
     const utility::Uuid &uuid,
-    const utility::JsonStore &initial_json)
+    const utility::JsonStore &initial_json,
+    bool has_sequence_timing)
 
     : caf::event_based_actor(cfg), base_(name, media_reference), parent_() {
     if (not uuid.is_null())
         base_.set_uuid(uuid);
     base_.set_reader(reader);
+    base_.set_has_sequence_timing(has_sequence_timing);
     json_store_ = spawn<json_store::JsonStoreActor>(
         utility::Uuid::generate(), initial_json, std::chrono::milliseconds(50));
     link_to(json_store_);
@@ -1288,7 +1290,7 @@ caf::message_handler MediaSourceActor::message_handler() {
                             state["base"] = source.serialise();
                             state["actors"] = nlohmann::json::object();
                             UuidActor destination(source.uuid(), spawn<MediaSourceActor>(state));
-                            duplicate(rp, destination, [=]() mutable {
+                            duplicate(rp, destination, original.uri(), [=]() mutable {
                                 verify_local_copy(rp, copy_hook, owner, original, revision,
                                                   local, destination);
                             });
@@ -1311,7 +1313,8 @@ caf::message_handler MediaSourceActor::message_handler() {
             auto rp = make_response_promise<UuidUuidActor>();
             auto uuid = Uuid::generate();
             auto actor = spawn<MediaSourceActor>(
-                base_.name(), base_.reader(), base_.media_reference(), uuid);
+                base_.name(), base_.reader(), base_.media_reference(), uuid,
+                JsonStore(R"({"colour_pipeline": {}})"_json), base_.has_sequence_timing());
             duplicate(rp, UuidActor(uuid, actor));
             return rp;
         },
@@ -1408,6 +1411,11 @@ caf::message_handler MediaSourceActor::message_handler() {
 
 
         [=](media::rescan_atom atom, bool force_change_signal) -> result<MediaReference> {
+            if (base_.has_sequence_timing()) {
+                uri_status_cache_.clear();
+                update_media_status();
+                return base_.media_reference();
+            }
             auto rp = make_response_promise<MediaReference>();
 
             // trigger status update
@@ -1987,6 +1995,9 @@ void MediaSourceActor::update_stream_media_reference(
     const utility::FrameRate &rate,
     const utility::Timecode &timecode) {
 
+    if (base_.has_sequence_timing())
+        return;
+
     MediaReference media_reference = base_.media_reference(stream_uuid);
 
     if (not media_reference.timecode().total_frames())
@@ -2100,7 +2111,7 @@ void MediaSourceActor::verify_local_copy(
 
 void MediaSourceActor::duplicate(
     caf::typed_response_promise<utility::UuidUuidActor> rp,
-    const UuidActor &destination, std::function<void()> copied) {
+    const UuidActor &destination, const caf::uri &shared_uri, std::function<void()> copied) {
     auto fail = [=](const error &err) mutable {
         if (rp.pending()) {
             send_exit(destination.actor(), caf::exit_reason::user_shutdown);
@@ -2111,7 +2122,9 @@ void MediaSourceActor::duplicate(
         mail(json_store::get_json_atom_v)
             .request(json_store_, infinite)
             .then(
-                [=](const JsonStore &meta) mutable {
+                [=](JsonStore meta) mutable {
+                    if (!shared_uri.empty())
+                        meta["shared_source_uri"] = to_string(shared_uri);
                     mail(json_store::set_json_atom_v, meta)
                         .request(destination.actor(), infinite)
                         .then(
@@ -2212,6 +2225,8 @@ void MediaSourceActor::build_media_streams(
         // HACK!!!
 
         auto uuid   = utility::Uuid::generate();
+        if (base_.has_sequence_timing())
+            stream_detail.duration_ = base_.media_reference().duration();
         auto stream = spawn<MediaStreamActor>(stream_detail, uuid);
         link_to(stream);
         join_event_group(this, stream);

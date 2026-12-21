@@ -232,10 +232,15 @@ class StandardPlugin : public caf::event_based_actor, public module::Module {
         bookmark::AnnotationBasePtr annotation_data,
         const bool annotation_is_empty);
 
+    bool replace_bookmark_annotation(
+        const utility::Uuid &bookmark_id,
+        bookmark::AnnotationBasePtr expected,
+        bookmark::AnnotationBasePtr replacement);
+
     void update_bookmark_detail(
         const utility::Uuid bookmark_id, const bookmark::BookmarkDetail &bmd);
 
-    void remove_bookmark(const utility::Uuid &bookmark_id, const bool only_if_empty = false);
+    bool remove_bookmark(const utility::Uuid &bookmark_id, const bool only_if_empty = false);
 
     /* Get the (unique) name of the current, active viewport in xSTUDIO's
     main UI window. */

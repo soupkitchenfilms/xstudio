@@ -2,6 +2,7 @@
 #include "xstudio/atoms.hpp"
 #include "xstudio/media_reader/image_buffer_set.hpp"
 #include "xstudio/ui/viewport/viewport_frame_queue_actor.hpp"
+#include "xstudio/ui/viewport/viewport_layout_plugin.hpp"
 #include "xstudio/utility/helpers.hpp"
 #include "xstudio/utility/logging.hpp"
 #include "xstudio/utility/uuid.hpp"
@@ -503,27 +504,24 @@ void ViewportFrameQueueActor::append_overlays_data(
     // handler would be decrementing their copy, not a global (shared) counter.
 
     auto add_layout_data = [=](media_reader::ImageBufDisplaySetPtr result) mutable {
+        auto apply_layout = [=](const media_reader::ImageSetLayoutDataPtr &layout_data) mutable {
+            auto rr = new media_reader::ImageBufDisplaySet(*result);
+            rr->set_layout_data(layout_data);
+            for (int i = 0; i < rr->num_onscreen_images(); ++i) {
+                if (static_cast<size_t>(i) < layout_data->image_transforms_.size())
+                    rr->onscreen_image_m(i).set_layout_transform(layout_data->image_transforms_[i]);
+            }
+            add_overlays_data(rr);
+        };
         mail(viewport_layout_atom_v, viewport_layout_mode_name_, result)
             .request(viewport_layout_manager_, std::chrono::milliseconds(250))
-            .then(
-                [=](const media_reader::ImageSetLayoutDataPtr &layout_data) mutable {
-                    auto rr = new media_reader::ImageBufDisplaySet(*result);
-                    rr->set_layout_data(layout_data);
-                    // here we set the layout transform matrix on the
-                    // image buffers, if available
-                    for (int i = 0; i < rr->num_onscreen_images(); ++i) {
-                        if (static_cast<size_t>(i) < layout_data->image_transforms_.size()) {
-                            media_reader::ImageBufPtr &im = rr->onscreen_image_m(i);
-                            im.set_layout_transform(layout_data->image_transforms_[i]);
-                        }
-                    }
-                    add_overlays_data(rr);
-                },
-                [=](caf::error &err) mutable {
-                    log_caf_error(err, spdlog::level::warn, "C");
-                    auto rr = new media_reader::ImageBufDisplaySet(*result);
-                    add_overlays_data(rr);
-                });
+            .then(apply_layout, [=](caf::error &err) mutable {
+                log_caf_error(err, spdlog::level::warn, "C");
+                auto fallback = std::make_shared<media_reader::ImageSetLayoutData>();
+                ViewportLayoutPlugin::set_default_layout(result, *fallback);
+                fallback->compute_hash();
+                apply_layout(fallback);
+            });
     };
 
     media_reader::ImageBufDisplaySetPtr foo(__rr);

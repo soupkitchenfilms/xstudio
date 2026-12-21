@@ -473,7 +473,7 @@ utility::Uuid StandardPlugin::create_bookmark_on_frame(
     scoped_actor sys{system()};
     try {
 
-        // Resolve the media actor directly from the frame's media address —
+        // Resolve the media actor directly from the frame's media address -
         // the media source address can be stale (e.g. sources swapped since
         // this frame went on screen) while the media item itself persists.
         auto media = caf::actor_cast<caf::actor>(frame_details.media_addr());
@@ -699,6 +699,25 @@ AnnotationBasePtr StandardPlugin::get_bookmark_annotation(const utility::Uuid &b
     return result;
 }
 
+bool StandardPlugin::replace_bookmark_annotation(
+    const utility::Uuid &bookmark_id, AnnotationBasePtr expected, AnnotationBasePtr replacement) {
+    scoped_actor sys{system()};
+    try {
+        auto bookmark = utility::request_receive<utility::UuidActor>(
+            *sys, bookmark_manager_, bookmark::get_bookmark_atom_v, bookmark_id);
+        // The read handler returns a placeholder for an empty bookmark.
+        const auto *base = expected.get();
+        if (base && typeid(*base) == typeid(AnnotationBase) &&
+            expected->bookmark_uuid_ == bookmark_id)
+            expected.reset();
+        return utility::request_receive<bool>(
+            *sys, bookmark.actor(), bookmark::add_annotation_atom_v, expected, replacement);
+    } catch (const std::exception &error) {
+        spdlog::warn("{} {}", __PRETTY_FUNCTION__, error.what());
+        return false;
+    }
+}
+
 bool StandardPlugin::update_bookmark_annotation(
     const utility::Uuid bookmark_id,
     AnnotationBasePtr annotation_data,
@@ -773,7 +792,7 @@ void StandardPlugin::update_bookmark_detail(
     }
 }
 
-void StandardPlugin::remove_bookmark(
+bool StandardPlugin::remove_bookmark(
     const utility::Uuid &bookmark_id, const bool only_if_empty) {
 
     scoped_actor sys{system()};
@@ -784,13 +803,14 @@ void StandardPlugin::remove_bookmark(
             const auto detail = utility::request_receive<BookmarkDetail>(
                 *sys, bookmark_manager_, bookmark::bookmark_detail_atom_v, bookmark_id);
             if (detail.note_ && !detail.note_->empty())
-                return;
+                return false;
         }
 
-        std::ignore = utility::request_receive<bool>(
+        return utility::request_receive<bool>(
             *sys, bookmark_manager_, bookmark::remove_bookmark_atom_v, bookmark_id);
     } catch (std::exception &e) {
         spdlog::warn("{} {}", __PRETTY_FUNCTION__, e.what());
+        return false;
     }
 }
 

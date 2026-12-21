@@ -3,7 +3,6 @@
 #include <caf/actor_registry.hpp>
 
 #include <algorithm>
-#include <charconv>
 #include <chrono>
 #include <cmath>
 
@@ -47,52 +46,39 @@ void ViewportLayoutPlugin::init() {
             return ViewportRendererPtr(make_renderer(window_id, prefs));
         },
         [=](viewport_layout_atom,
-            const std::string &layout_mode,
-            const JsonStore &python_plugin_layout) {
-            // this comes in from Python - we can't get exchange size_t between
-            // C++ and python, PyBind and caf get their knickers in a twist trying
-            // to infer the integer type, so the hash is stringified at both
-            // ends.
-            try {
-
-                size_t hash;
-                auto h = python_plugin_layout.at("hash").get<std::string>();
-                const auto end = h.data() + h.size();
-                const auto parsed = std::from_chars(h.data(), end, hash);
-                if (parsed.ec != std::errc() || parsed.ptr != end)
-                    throw std::runtime_error("Invalid layout hash");
-                std::ignore =
-                    mail(viewport_layout_atom_v, layout_mode, python_plugin_layout, hash)
-                        .delegate(caf::actor_cast<caf::actor>(this));
-
-            } catch (std::exception &e) {
-                spdlog::warn("{} {}", __PRETTY_FUNCTION__, e.what());
-                for (auto it = pending_responses_.begin(); it != pending_responses_.end();) {
-                    if (it->first.first != layout_mode) {
-                        ++it;
-                        continue;
-                    }
-                    for (auto &rp : it->second.responses)
-                        rp.deliver(it->second.fallback);
-                    it = pending_responses_.erase(it);
+            const std::string &request_id,
+            const JsonStore &payload) {
+            const auto p = std::find_if(pending_responses_.begin(), pending_responses_.end(),
+                [&](const auto &entry) { return entry.second.id == request_id; });
+            if (p == pending_responses_.end()) {
+                // The ids of an older settings generation were cleared.
+                const auto late = late_layouts_.find(request_id);
+                if (late == late_layouts_.end())
+                    return;
+                const auto entry = late->second;
+                late_layouts_.erase(late);
+                if (payload.is_null())
+                    return;
+                if (auto layout = python_layout_data_to_ours(payload, entry.image_count)) {
+                    layouts_cache_[entry.key.first][entry.key.second] = layout;
+                    anon_mail(playhead::redraw_viewport_atom_v).send(gobal_playhead_events_);
                 }
-            }
-        },
-        [=](viewport_layout_atom,
-            const std::string &layout_mode,
-            const JsonStore &python_plugin_layout,
-            size_t hash) {
-            auto p = pending_responses_.find({layout_mode, hash});
-            if (p == pending_responses_.end())
                 return;
-            auto layout_data = python_layout_data_to_ours(
-                python_plugin_layout, p->second.fallback->image_transforms_.size());
-            if (layout_data)
-                layouts_cache_[layout_mode][hash] = layout_data;
-            else
-                layout_data = p->second.fallback;
+            }
+            auto data = p->second.fallback;
+            if (!payload.is_null()) {
+                auto layout = python_layout_data_to_ours(payload, data->image_transforms_.size());
+                if (layout) {
+                    layouts_cache_[p->first.first][p->first.second] = layout;
+                    data = layout;
+                }
+            } else {
+                if (late_layouts_.size() >= 256)
+                    late_layouts_.clear();
+                late_layouts_[p->second.id] = {p->first, data->image_transforms_.size()};
+            }
             for (auto &rp : p->second.responses)
-                rp.deliver(layout_data);
+                rp.deliver(data);
             pending_responses_.erase(p);
         },
         [=](viewport_layout_atom,
@@ -150,6 +136,12 @@ void ViewportLayoutPlugin::do_layout(
     const std::string &layout_mode,
     const media_reader::ImageBufDisplaySetPtr &image_set,
     media_reader::ImageSetLayoutData &layout_data) {
+    set_default_layout(image_set, layout_data);
+}
+
+void ViewportLayoutPlugin::set_default_layout(
+    const media_reader::ImageBufDisplaySetPtr &image_set,
+    media_reader::ImageSetLayoutData &layout_data) {
     const int count = image_set->num_onscreen_images();
     layout_data.image_transforms_.resize(count);
     layout_data.layout_aspect_ = 1.0f;
@@ -173,25 +165,24 @@ void ViewportLayoutPlugin::__do_layout(
     // plugin for doing viewport layouts. We send a message to the event_group_
     // which calls the do_layout' function of
     if (is_python_plugin_ && event_group_) {
-        // We need python side to receive the hash for the image layout inputs (image sizes and
-        // pixel aspects) but the hash is size_t which we can't interchange directly with python
-        // as it handles integers differently, so we stringify the hash. Python plugin then
-        // sends back the layout data with the hash as a string which we need to decode to
-        // size_t again.
         auto &pending = pending_responses_[{layout_mode, image_set->images_layout_hash()}];
         pending.responses.push_back(rp);
-        if (!pending.fallback) {
-            auto fallback = std::make_shared<media_reader::ImageSetLayoutData>();
-            ViewportLayoutPlugin::do_layout(layout_mode, image_set, *fallback);
-            fallback->compute_hash();
-            pending.fallback = fallback;
+        if (pending.fallback)
+            return;
+        auto fallback = std::make_shared<media_reader::ImageSetLayoutData>();
+        set_default_layout(image_set, *fallback);
+        fallback->compute_hash();
+        pending.fallback = fallback;
+        pending.id = fmt::format("{}:{}", settings_generation_, ++request_number_);
+        mail(viewport_layout_atom_v, pending.id, JsonStore(nullptr))
+            .delay(std::chrono::milliseconds(150)).send(this);
+        try {
+            mail(viewport_layout_atom_v, layout_mode, image_set->as_json(), pending.id)
+                .send(event_group_);
+        } catch (const std::exception &error) {
+            spdlog::warn("Cannot send layout request: {}", error.what());
+            mail(viewport_layout_atom_v, pending.id, JsonStore(nullptr)).send(this);
         }
-        mail(
-            viewport_layout_atom_v,
-            layout_mode,
-            image_set->as_json(),
-            fmt::format("{}", image_set->images_layout_hash()))
-            .send(event_group_);
         return;
     }
 
@@ -278,9 +269,7 @@ ViewportLayoutPlugin::python_layout_data_to_ours(
                                 m[r][c] = number(v[r * 4 + c]);
                         result->image_transforms_.push_back(m);
                     } else if (v.is_array() && v.size() == 7) {
-                        // SKF 0019: (tx, ty, sx, sy, rotate_degrees, flipH, flipV) —
-                        // everything a conform reposition needs: scale/flip, then
-                        // rotate, then translate (in normalised image space)
+                        // Apply scale and flip, then rotation and translation.
                         const float tx = number(v[0]), ty = number(v[1]);
                         const float sx = number(v[2]), sy = number(v[3]);
                         const float rot = number(v[4]) * 3.14159265358979f / 180.0f;
@@ -382,6 +371,12 @@ void ViewportLayoutPlugin::add_layout_mode(
 void ViewportLayoutPlugin::attribute_changed(
     const utility::Uuid &attribute_uuid, const int role) {
     // this forces re-computation of the layout geometry
+    ++settings_generation_;
+    for (auto &[key, pending] : pending_responses_)
+        for (auto &rp : pending.responses)
+            rp.deliver(pending.fallback);
+    pending_responses_.clear();
+    late_layouts_.clear();
     layouts_cache_.clear();
     // now force viewports to redraw
     anon_mail(playhead::redraw_viewport_atom_v).send(gobal_playhead_events_);

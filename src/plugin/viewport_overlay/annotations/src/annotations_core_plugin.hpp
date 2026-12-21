@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <deque>
+#include <tuple>
+
 #include "xstudio/plugin_manager/plugin_base.hpp"
 #include "annotation.hpp"
 #include "annotation_opengl_renderer.hpp"
@@ -72,7 +75,8 @@ class AnnotationsCore : public plugin::StandardPlugin {
         Imath::V2f drag_start;
         utility::Uuid edited_bookmark_id;
         utility::Uuid pending_bookmark_id;
-        bookmark::AnnotationBasePtr pending_annotation;
+        caf::actor client;
+        bool delete_caption = false;
         HandleHoverState caption_handle_over_state_ = {HandleHoverState::NotHovered};
         std::size_t skip_render_caption_id          = {0};
         utility::Uuid user_id;
@@ -130,8 +134,6 @@ class AnnotationsCore : public plugin::StandardPlugin {
 
     void schedule_bookmark_update(LiveEditData &user_edit_data);
 
-    Annotation *modifiable_annotation(LiveEditData &user_edit_data);
-
     void remove_live_caption(LiveEditData &user_edit_data);
 
     void clear_live_caption(LiveEditData &user_edit_data);
@@ -148,8 +150,12 @@ class AnnotationsCore : public plugin::StandardPlugin {
 
     void redo(LiveEditData &user_edit_data);
 
-    void save_pending_annotation(LiveEditData &user_edit_data);
-    void push_live_edit_to_bookmark(LiveEditData &user_edit_data);
+    void apply_history(LiveEditData &user_edit_data, bool redo);
+    void report_save(const LiveEditData &edit, const std::string &event);
+    void retain_failed_edit(const LiveEditData &edit);
+    using SaveDestination = std::tuple<utility::Uuid, std::string, utility::Uuid>;
+    std::map<SaveDestination, std::deque<LiveEditData>> failed_edits_;
+    void push_live_edit_to_bookmark(LiveEditData &user_edit_data, bool finish_stroke = false);
 
     void broadcast_live_stroke(
         const LiveEditData &user_edit_data,
@@ -207,8 +213,8 @@ class AnnotationsCore : public plugin::StandardPlugin {
         const utility::Uuid &anno_uuid,
         const media_reader::ImageBufPtr &annotated_image = media_reader::ImageBufPtr());
 
-    void remove_bookmark(const utility::Uuid &bookmark_id) {
-        plugin::StandardPlugin::remove_bookmark(bookmark_id);
+    bool remove_bookmark(const utility::Uuid &bookmark_id) {
+        return plugin::StandardPlugin::remove_bookmark(bookmark_id);
     }
 
     void clear_annotation(LiveEditData &user_edit_data);
@@ -223,24 +229,6 @@ class AnnotationsCore : public plugin::StandardPlugin {
     }
 
     PerUserUndoRedo undo_redo_impl_;
-
-    template <typename T, typename... TT>
-    bool undoable_action(
-        bool concat, LiveEditData &user_edit_data, Annotation *annotation, TT &&...args) {
-
-        return undo_redo_impl_.undoable_action<T>(
-            concat,
-            user_edit_data->user_id,
-            user_edit_data->edited_bookmark_id,
-            *annotation,
-            args...);
-    }
-
-    template <typename T, typename... TT>
-    bool undoable_action(LiveEditData &user_edit_data, Annotation *annotation, TT &&...args) {
-
-        return undoable_action<T>(false, user_edit_data, annotation, args...);
-    }
 
     std::set<LiveEditData> bookmark_update_queue_;
 

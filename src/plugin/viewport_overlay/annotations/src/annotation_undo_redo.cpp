@@ -29,7 +29,7 @@ bool AddStroke::undo(Annotation **annotation) {
         p--;
         if (std::holds_alternative<Stroke>(*p)) {
             auto &stroke = std::get<Stroke>(*p);
-            if (stroke == stroke_) {
+            if (stroke.id() == stroke_.id()) {
                 (*annotation)->canvas().remove_item(p);
                 return true;
             }
@@ -125,7 +125,8 @@ bool DeleteCaption::undo(Annotation **annotation) {
     auto p     = (*annotation)->canvas().begin();
     size_t idx = caption_idx_;
     while (p != (*annotation)->canvas().end() && idx) {
-        idx--;
+        ++p;
+        --idx;
     }
 
     if (p == (*annotation)->canvas().end()) {
