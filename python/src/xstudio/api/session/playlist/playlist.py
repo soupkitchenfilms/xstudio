@@ -7,7 +7,7 @@ from xstudio.core import create_divider_atom, media_rate_atom, playhead_rate_ato
 from xstudio.core import remove_media_atom, VectorUuid, move_media_atom, create_playhead_atom, selection_actor_atom
 from xstudio.core import convert_to_timeline_atom, convert_to_subset_atom, convert_to_contact_sheet_atom
 from xstudio.core import reflag_container_atom, expanded_atom, session_atom, copy_media_atom
-from xstudio.core import FrameList, FrameRate, MediaType, UuidActorVec
+from xstudio.core import FrameList, FrameRate, MediaType, UuidActor, UuidActorVec, actor
 
 from xstudio.api.session.container import Container, PlaylistTree
 from xstudio.api.session.playhead.playhead import Playhead
@@ -21,6 +21,7 @@ from xstudio.api.auxiliary.json_store import JsonStoreHandler
 
 import json
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 class Playlist(Container, NotificationHandler, JsonStoreHandler):
     """Playlist object."""
@@ -115,27 +116,45 @@ class Playlist(Container, NotificationHandler, JsonStoreHandler):
 
         return media
 
-    def add_media(self, path, frame_list=None, before_uuid=Uuid()):
+    def add_media(self, path, frame_list=None, before_uuid=Uuid(), rate=None):
         """Add media from path.
 
         Args:
             path(str/URI): path to collect media from.
+            frame_list(FrameList): Explicit file frames for an image sequence.
+            rate(FrameRate): Source rate to use when the media has no timing.
 
         Returns:
             media(Media): Media.
         """
-        if isinstance(path, URI):
-            result = self.connection.request_receive(self.remote, add_media_atom(), path, False, before_uuid)[0]
+        if isinstance(path, URI) and frame_list is None:
+            args = (path, False) if rate is None else (path, False, rate)
+            items = self.connection.request_receive(
+                self.remote, add_media_atom(), *args, before_uuid
+            )[0]
+            if len(items) != 1:
+                raise ValueError("Expected one media item for {}, received {}".format(path, len(items)))
+            result = items[0]
         else:
-            ppp = parse_posix_path(path)
-            name = Path(path).name.split(".", 1)[0] # this is to match what happens internally with a URI above
-
-            if not str(ppp[1]) and frame_list is None:
-                result = self.connection.request_receive(self.remote, add_media_atom(), name, ppp[0], before_uuid)[0]
+            uri = path
+            if not isinstance(uri, URI):
+                uri, detected = parse_posix_path(path)
+                if frame_list is None and str(detected):
+                    frame_list = detected
+            name = str(path)
+            if isinstance(path, URI):
+                name = unquote(urlsplit(name).path)
+            # match the name that is made internally for a URI above
+            name = Path(name).name.split(".", 1)[0]
+            args = (name, uri)
+            if rate is not None:
+                args += (frame_list if frame_list is not None else FrameList(), rate,
+                         UuidActor(before_uuid, actor()))
+            elif frame_list is not None:
+                args += (frame_list, before_uuid)
             else:
-                result = self.connection.request_receive(
-                    self.remote, add_media_atom(), name, ppp[0], ppp[1] if frame_list is None else frame_list, before_uuid
-                )[0]
+                args += (before_uuid,)
+            result = self.connection.request_receive(self.remote, add_media_atom(), *args)[0]
 
         if isinstance(result, UuidActorVec):
             r = [Media(self.connection, i.actor, i.uuid) for i in result]

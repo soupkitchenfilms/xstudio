@@ -23,16 +23,26 @@ using namespace xstudio;
 namespace py = pybind11;
 
 void py_link(py::module_ &m) {
+    py::class_<caf::python::LinkDeadline>(m, "LinkDeadline")
+        .def(py::init<int64_t>())
+        .def("remaining", &caf::python::LinkDeadline::remaining);
+    caf::python::py_context::start_callbacks();
     py::class_<caf::python::py_context>(m, "Link")
         .def(py::init<>())
         .def("connect_remote", &caf::python::py_context::connect_remote)
         .def("connect_local", &caf::python::py_context::connect_local)
+        .def_static("_shutdown_callbacks", &caf::python::py_context::shutdown_callbacks)
         .def("disconnect", &caf::python::py_context::disconnect)
+        .def("dequeue_until", &caf::python::py_context::dequeue_until)
         .def("send", &caf::python::py_context::py_send, "Sends a message to an actor")    
         .def(
             "wait_for_xstudio_exit",
             &caf::python::py_context::py_wait_for_xstudio_exit,
-            "Blocks the calling thread until xSTUDIO exits.")
+            "Blocks until xSTUDIO exits or the wait is cancelled.")
+        .def("prepare_exit_wait", &caf::python::py_context::prepare_exit_wait,
+             py::arg("background") = false)
+        .def("cancel_exit_wait", &caf::python::py_context::cancel_exit_wait,
+             py::arg("background") = false)
         .def(
             "request",
             &caf::python::py_context::py_request,
@@ -67,4 +77,5 @@ void py_link(py::module_ &m) {
         .def("set_remote", &caf::python::py_context::py_set_remote, "Set the remote handle")
         .def("host", &caf::python::py_context::host, "Remote host")
         .def("port", &caf::python::py_context::port, "Remote port");
+    py::module_::import("atexit").attr("register")(m.attr("Link").attr("_shutdown_callbacks"));
 }

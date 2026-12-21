@@ -4,7 +4,7 @@
 Controls xStudio connections.
 """
 
-from xstudio.core import absolute_receive_timeout
+from xstudio.core import LinkDeadline
 from xstudio.core import version_atom, authenticate_atom
 from xstudio.core import get_application_mode_atom, broadcast_down_atom
 from xstudio.core import join_broadcast_atom, exit_atom, api_exit_atom, leave_broadcast_atom, get_event_group_atom
@@ -13,25 +13,15 @@ from xstudio.core import XSTUDIO_LOCAL_PLUGIN_PATH
 from xstudio.api import API
 from xstudio.core import RemoteSessionManager, remote_session_path
 import uuid
-import time
 import os
 import traceback
 from collections import deque
 from pathlib import Path
-from threading import Thread, Lock, Event, get_ident
+from threading import Thread, Lock, Event, current_thread, get_ident, local
 
 
 class _FairLock(object):
-    """SKF 0016: FIFO-fair re-entrant lock serialising link traffic.
-
-    The Link wraps a single CAF scoped_actor which is not thread-safe, and
-    since #347 Link.request() blocks inline for its own response on that
-    shared mailbox. The C++ side releases the GIL while it waits (so other
-    Python threads keep running), which is only safe if one thread at a time
-    is inside the link — hence this lock around every mailbox call. A plain
-    threading.Lock allows barging: an API-heavy worker re-acquiring in a loop
-    can starve menu/hotkey callbacks. Waiters here are served in arrival order.
-    """
+    """Serve link callers in arrival order while allowing nested calls."""
 
     def __init__(self):
         self._mutex = Lock()
@@ -39,19 +29,50 @@ class _FairLock(object):
         self._owner = None
         self._depth = 0
 
-    def acquire(self):
+    def acquire(self, deadline=None):
         me = get_ident()
-        with self._mutex:
-            if self._owner == me:
-                self._depth += 1
-                return
-            if self._owner is None and not self._waiters:
-                self._owner = me
-                self._depth = 1
-                return
-            ev = Event()
-            self._waiters.append((me, ev))
-        ev.wait()
+        ticket = None
+        timeout = -1 if deadline is None else max(0, deadline.remaining())
+        try:
+            if not self._mutex.acquire(timeout=timeout):
+                return False
+            try:
+                if self._owner == me:
+                    self._depth += 1
+                    return True
+                if self._owner is None:
+                    self._owner = me
+                    self._depth = 1
+                    return True
+                ticket = (me, Event())
+                self._waiters.append(ticket)
+            finally:
+                self._mutex.release()
+            if ticket[1].wait(None if deadline is None else max(0, deadline.remaining())):
+                return True
+            with self._mutex:
+                if self._owner == me:
+                    self._handoff()
+                else:
+                    self._waiters.remove(ticket)
+            return False
+        except BaseException:
+            if ticket is not None:
+                with self._mutex:
+                    if self._owner == me:
+                        self._handoff()
+                    elif ticket in self._waiters:
+                        self._waiters.remove(ticket)
+            raise
+
+    def _handoff(self):
+        if self._waiters:
+            self._owner, event = self._waiters.popleft()
+            self._depth = 1
+            event.set()
+        else:
+            self._owner = None
+            self._depth = 0
 
     def release(self):
         with self._mutex:
@@ -60,15 +81,7 @@ class _FairLock(object):
             self._depth -= 1
             if self._depth:
                 return
-            if self._waiters:
-                # hand ownership straight to the longest waiter — no window
-                # for the releasing thread to barge back in
-                who, ev = self._waiters.popleft()
-                self._owner = who
-                self._depth = 1
-                ev.set()
-            else:
-                self._owner = None
+            self._handoff()
 
     def __enter__(self):
         self.acquire()
@@ -93,6 +106,8 @@ class Connection(object):
         self.link = Link()
         # SKF 0016: serialises all mailbox traffic across threads
         self.link_lock = _FairLock()
+        self._dispatcher = Lock()
+        self._dispatching = local()
         self.connected = False
         self.app_type = None
         self.app_version = None
@@ -106,6 +121,9 @@ class Connection(object):
         self.broadcast_channel = {}
         self.keep_processing = True
         self.background_processing = background_processing
+
+        self.queue_thread = None
+        self._processing_lock = Lock()
 
         self.plugins = {}
         self.hud_plugins = {}
@@ -222,7 +240,9 @@ class Connection(object):
 
     def stop_processing_events(self):
         """Stop processing events forever."""
-        self.keep_processing = False
+        with self._processing_lock:
+            self.keep_processing = False
+            self.link.cancel_exit_wait()
 
     def process_events_forever(self, timeout=10):
         """Process pending events forever."""
@@ -235,9 +255,12 @@ class Connection(object):
            timeout (int): Millisecs to process for.
            forever (bool): Don't return until API shutsdown.
         """
-        self.keep_processing = True
+        with self._processing_lock:
+            self.keep_processing = True
+            if forever:
+                wait = self.link.prepare_exit_wait()
         if forever:
-            self.link.wait_for_xstudio_exit()
+            wait()
         else:
             while self.connected and self.keep_processing:
                 self.dequeue_messages(timeout)
@@ -305,19 +328,19 @@ class Connection(object):
         sender = event[-1]
         sender_key = str(sender)
 
-        if sender_key in self.broadcast_handlers:
-            for i in self.broadcast_handlers[sender_key].keys():
-                self.broadcast_handlers[sender_key][i](sender, req_id, event[:len(event)-2])
-        elif sender_key in self.broadcast_channel:
-            for i in self.broadcast_channel[sender_key].keys():
-                self.broadcast_channel[sender_key][i](sender, req_id, event[:len(event)-2])
-
-            # remove callbacks to down broadcaster
-            if len(event) == 3 and type(event[0]) == type(broadcast_down_atom()):
-                self.leave_broadcast(sender, False)
-        else:
-            pass
-            # print("ignored broadcast", sender, req_id, event[:len(event)-2])
+        dispatcher = getattr(self._dispatching, "session", None)
+        handlers = self.broadcast_handlers.get(sender_key)
+        channel = handlers is None
+        if channel:
+            handlers = self.broadcast_channel.get(sender_key, {})
+        for handler in list(handlers.values()):
+            if dispatcher is not None and dispatcher is not self._dispatcher:
+                return
+            handler(sender, req_id, event[:-2])
+        if (channel and sender_key in self.broadcast_channel and len(event) == 3
+                and type(event[0]) == type(broadcast_down_atom())
+                and (dispatcher is None or dispatcher is self._dispatcher)):
+            self.leave_broadcast(sender, False)
 
     def get_authentication_from_stdin(self):
         """Request lock key from user.
@@ -406,6 +429,7 @@ class Connection(object):
         # clear old handlers..
         self.broadcast_channel = {}
         self.broadcast_handlers = {}
+        self._dispatcher = Lock()
 
         # connect to api broadcast.
         broadcast = self.request_receive(self.link.remote(), get_event_group_atom())[0]
@@ -416,17 +440,25 @@ class Connection(object):
 
     def stop_background_processing(self):
         """Stop event processing thread."""
-        try:
-            self.stop_processing_events()
-            self.queue_thread.join()
-        except:
-            pass
+        with self._processing_lock:
+            self._stop_background_processing()
+
+    def _stop_background_processing(self):
+        thread = self.queue_thread
+        if thread is None:
+            return
+        self.link.cancel_exit_wait(True)
+        if thread is not None and thread is not current_thread():
+            thread.join()
+        self.queue_thread = None
 
     def start_background_processing(self):
         """Start event processing thread."""
-        self.stop_background_processing()
-        self.queue_thread = Thread(target=self.process_events_forever)
-        self.queue_thread.start()
+        with self._processing_lock:
+            self._stop_background_processing()
+            thread = Thread(target=self.link.prepare_exit_wait(True))
+            thread.start()
+            self.queue_thread = thread
 
 
     def __del__(self):
@@ -449,11 +481,13 @@ class Connection(object):
 
     def request_receive_timeout(self, timeout_milli, *args):
         """Send message and return response."""
-        # SKF 0016: one thread in the link at a time; the C++ request releases
-        # the GIL while it waits, so other threads still run (they queue here
-        # only if they also need the link).
-        with self.link_lock:
-            return self.link.request(timeout_milli, *args)
+        deadline = LinkDeadline(timeout_milli)
+        if not self.link_lock.acquire(deadline):
+            raise RuntimeError("Dequeue timeout")
+        try:
+            return self.link.request(deadline, *args)
+        finally:
+            self.link_lock.release()
 
     def spawn(self, *args):
         """Spawn remote actor
@@ -495,64 +529,58 @@ class Connection(object):
 
     def dequeue_messages(self, timeout=10):
         """Pop waiting messages"""
-        while True:
-            try:
-                # SKF 0016: lock per iteration so request threads interleave
-                # fairly with a background event pump
-                with self.link_lock:
-                    self._dequeue_messages(timeout)
-            except (TimeoutError, SystemError) as e:
-                break
-            except TimeoutError as e:
-                break
+        try:
+            self._dequeue_messages(timeout)
+        except (TimeoutError, SystemError):
+            pass
 
-    def _dequeue_messages(self, timeout_milli, watch_for = None):
-        """Pop response messages off stack.
-
-        Kwargs:
-           timeout_milli (int): Milliseconds timeout.
-        """
-        start = time.perf_counter()
-
-        if watch_for and watch_for in self.responses and self.responses[watch_for] is not None:
+    def _dequeue_messages(self, timeout_milli, watch_for=None):
+        if watch_for is not None and self.responses.get(watch_for) is not None:
             return
 
-        while True:
-
-            try:
-                msg = self.link.dequeue_message_with_timeout(
-                    absolute_receive_timeout(int(5000))
-                )
-            except Exception as e:
-                if str(e) == "Dequeue timeout":
-                    raise TimeoutError("Dequeue timeout")
-                else:
+        deadline = LinkDeadline(timeout_milli)
+        dispatcher = self._dispatcher
+        if dispatcher is None or getattr(self._dispatching, "session", None) is not None:
+            return
+        if not dispatcher.acquire(timeout=max(0, deadline.remaining())):
+            return
+        try:
+            self._dispatching.session = dispatcher
+            while dispatcher is self._dispatcher:
+                if not self.link_lock.acquire(deadline):
+                    return
+                try:
+                    if dispatcher is not self._dispatcher:
+                        return
+                    if timeout_milli > 0 and deadline.remaining() <= 0:
+                        return
+                    msg = self.link.dequeue_until(deadline)
+                except RuntimeError as error:
+                    if dispatcher is not self._dispatcher:
+                        return
+                    if str(error) == "Dequeue timeout":
+                        raise TimeoutError("Dequeue timeout") from error
                     raise
-
-            if msg is None:
-                raise TimeoutError("Dequeue timeout")
-
-            # response so add to map..
-            # and try for another message.
-            req_id = msg[-2]
-            if req_id in self.responses:
-                self.responses[req_id] = msg
-                if req_id == watch_for:
-                    break
-            else:
-                # assumed a brocast msg.. May not be..
-                self.handle_broadcast(msg)
-
-            # handle non responses
-
-            # exit loop if we've exceeded timeout
-            elapsed = (time.perf_counter() - start) * 1000
-            if elapsed > timeout_milli:
-                break
-            timeout_milli -= elapsed
+                finally:
+                    self.link_lock.release()
+                if dispatcher is not self._dispatcher:
+                    return
+                req_id = msg[-2]
+                if req_id in self.responses:
+                    self.responses[req_id] = msg
+                    if req_id == watch_for:
+                        return
+                else:
+                    self.handle_broadcast(msg)
+                if timeout_milli > 0 and deadline.remaining() <= 0:
+                    return
+        finally:
+            self._dispatching.session = None
+            dispatcher.release()
 
     def disconnect(self):
         """Disconnect from xstudio"""
+        self._dispatcher = None
         for plugin_name in self.plugins:
             self.plugins[plugin_name].cleanup()
         self.app_type = None
@@ -560,6 +588,7 @@ class Connection(object):
         self._api = None
         self.connected = False
         self.stop_background_processing()
+        self.responses.clear()
         self.link.disconnect()
 
     @property

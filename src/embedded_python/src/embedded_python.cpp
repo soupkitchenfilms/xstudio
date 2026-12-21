@@ -150,6 +150,19 @@ xstudio_sessions = {}
 void EmbeddedPython::finalize() {
     try {
         if (Py_IsInitialized() and inited_ and PyGILState_Check()) {
+            bool drained = true;
+            if (auto *module = PyDict_GetItemString(
+                    PyImport_GetModuleDict(), "xstudio.core.__pybind_xstudio"))
+                drained = py::handle(module)
+                              .attr("Link")
+                              .attr("_shutdown_callbacks")()
+                              .cast<bool>();
+            if (not drained) {
+                // A callback thread is still inside Python.
+                spdlog::warn("{} Python callback still running, interpreter left open",
+                    __PRETTY_FUNCTION__);
+                return;
+            }
             py::finalize_interpreter();
             inited_ = false;
             setup_  = false;

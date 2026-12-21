@@ -449,7 +449,7 @@ caf::message_handler PlaylistActor::message_handler() {
                 anon_mail(media_hook::gather_media_sources_atom_v, media, rate)
                     .send(actor_cast<caf::actor>(session_));
 
-            return mail(add_media_atom_v, UuidActor(uuid, media), uuid_before)
+            return mail(add_media_atom_v, UuidActor(uuid, media), uuid_before.uuid())
                 .delegate(actor_cast<caf::actor>(this));
         },
 

@@ -46,6 +46,33 @@ TEST(MediaReferenceTest, Test) {
     EXPECT_EQ(mr5.uri(4, frame), posix_path_to_uri("/tmp/test/test.0010.exr"));
 }
 
+TEST(MediaReferenceTest, ImplicitRange) {
+    MediaReference ref(posix_path_to_uri("/1-5/clip.1-5{:04d}.exr"), false);
+    EXPECT_EQ(ref.frame_count(), 5);
+    EXPECT_EQ(ref.uri_from_frame(1), posix_path_to_uri("/1-5/clip.0001.exr"));
+    MediaReference stepped(posix_path_to_uri("/clip.1-9x2{:04d}.exr"), false);
+    EXPECT_EQ(stepped.frame_list().frames(), (std::vector<int>{1, 3, 5, 7, 9}));
+    EXPECT_EQ(stepped.uri_from_frame(9), posix_path_to_uri("/clip.0009.exr"));
+
+    MediaReference signed_groups(posix_path_to_uri("/clip.-3--1,2-4x2{:04d}.exr"), false);
+    EXPECT_EQ(signed_groups.frame_list().frames(), (std::vector<int>{-3, -2, -1, 2, 4}));
+    for (const auto *literal : {"/clip.-{:04d}.exr", "/clip.1,,3{:04d}.exr", "/clip.{:04d}.exr"}) {
+        auto uri = posix_path_to_uri(literal);
+        MediaReference ref(uri, false);
+        EXPECT_EQ(ref.uri(), uri);
+        EXPECT_EQ(ref.frame_count(), 1);
+    }
+
+    auto remote = caf::make_uri("https://plates.example/clip.1-3%7B%3A04d%7D.exr?q=a#view");
+    ASSERT_TRUE(remote);
+    MediaReference web(*remote, false);
+    EXPECT_EQ(web.uri_from_frame(2), *caf::make_uri("https://plates.example/clip.0002.exr?q=a#view"));
+
+    MediaReference crossing(posix_path_to_uri("/clip.{1}{2:04d}.exr"), FrameList(-2, 2));
+    EXPECT_EQ(crossing.uri_from_frame(-2), posix_path_to_uri("/clip.-0002.exr"));
+    EXPECT_EQ(crossing.uri_from_frame(0), posix_path_to_uri("/clip.0000.exr"));
+}
+
 TEST(MediaReferenceURITest, Test) {
     MediaReference mr1(posix_path_to_uri("/tmp/test/test.{:04d}.exr"), std::string("1-24"));
 

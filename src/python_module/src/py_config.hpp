@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <memory>
 #include <vector>
 #include <string>
 
@@ -87,7 +88,7 @@ template <class T> class default_cpp_binding : public cpp_binding {
 
 using binding_ptr     = std::unique_ptr<binding>;
 using py_binding_ptr  = std::unique_ptr<py_binding>;
-using cpp_binding_ptr = std::unique_ptr<cpp_binding>;
+using cpp_binding_ptr = std::shared_ptr<cpp_binding>;
 
 template <typename T> class has_register_struct {
   private:
@@ -205,7 +206,7 @@ class py_config : public caf::actor_system_config {
 
     const std::unordered_map<std::string, binding *> &bindings() const { return bindings_; }
 
-    const std::unordered_map<std::string, cpp_binding *> &portable_bindings() const {
+    const std::unordered_map<std::string, cpp_binding_ptr> &portable_bindings() const {
         return portable_bindings_;
     }
 
@@ -253,19 +254,19 @@ class py_config : public caf::actor_system_config {
         const register_fun &reg = &default_python_class_init<T>) {
         if (reg)
             register_funs_.push_back([=](py::module &m) { reg(m, py_name); });
-        auto ptr = new default_cpp_binding<T>(py_name, reg != nullptr);
+        auto ptr = std::make_shared<default_cpp_binding<T>>(py_name, reg != nullptr);
         // all type names are prefix with "CAF."
         py_name.insert(0, "xstudio.core.__pybind_xstudio.");
-        cpp_bindings_.emplace(py_name, cpp_binding_ptr{ptr});
-        bindings_.emplace(std::move(py_name), ptr);
-        portable_bindings_.emplace(std::move(cpp_name), ptr);
+        cpp_bindings_.emplace(py_name, ptr);
+        bindings_.emplace(std::move(py_name), ptr.get());
+        portable_bindings_.emplace(std::move(cpp_name), std::move(ptr));
     }
 
 
     template <class T> void add_cpp(std::string name) { add_cpp<T>(name, name); }
 
   private:
-    std::unordered_map<std::string, cpp_binding *> portable_bindings_;
+    std::unordered_map<std::string, cpp_binding_ptr> portable_bindings_;
     std::unordered_map<std::string, binding *> bindings_;
     std::unordered_map<std::string, cpp_binding_ptr> cpp_bindings_;
     std::unordered_map<std::string, py_binding_ptr> py_bindings_;

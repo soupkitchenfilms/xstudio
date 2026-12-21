@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 import xstudio
 import os
+from pathlib import Path
+from xstudio.core import URI
 from xstudio.api.session.media import Media
 
 def test_rename_playlist(spawn):
@@ -71,7 +73,8 @@ def test_move_media(spawn):
     s = spawn.api.session
     (pl_uuid, pl) = s.create_playlist("TEST")
 
-    m1 = pl.add_media(os.environ["TEST_RESOURCE"]+"/media/test.mov")
+    movie = Path(os.environ["TEST_RESOURCE"], "media", "test.mov").resolve()
+    m1 = pl.add_media(URI(movie.as_uri()))
     m2 = pl.add_media(os.environ["TEST_RESOURCE"]+"/media/test.mov")
     assert isinstance(m1, Media) == True
     assert isinstance(m2, Media) == True

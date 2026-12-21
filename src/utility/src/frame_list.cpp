@@ -272,7 +272,8 @@ xstudio::utility::frame_groups_from_sequence_spec(const caf::uri &from_path) {
         // (see matching heal in MediaReference::uri_from_frame).
         static const std::regex broken_zero_pad(R"(\{:0?0d\})", std::regex::optimize);
         path = std::regex_replace(path, broken_zero_pad, "{:01d}");
-        const std::regex spec_re("\\{[^}]+\\}");
+        // Adjacent fields ('{1}{2:04d}': sign, then padded magnitude) form one number.
+        const std::regex spec_re("(\\{[^}]+\\})+");
         const std::regex path_re("^" + std::regex_replace(path, spec_re, "([0-9-]+)") + "$");
 #ifdef _WIN32
         std::smatch m;
@@ -292,7 +293,9 @@ xstudio::utility::frame_groups_from_sequence_spec(const caf::uri &from_path) {
 #endif
             if (std::regex_match(entryPath, m, path_re)) {
                 int frame = std::atoi(m[1].str().c_str());
-                if (fmt::format(fmt::runtime(path), frame) == entryPath) {
+                const int magnitude = frame < 0 ? -frame : frame;
+                if (fmt::format(fmt::runtime(path), frame, frame < 0 ? "-" : "", magnitude) ==
+                    entryPath) {
                     frames.insert(frame);
                 }
             }

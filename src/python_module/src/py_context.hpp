@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-#include <deque>
-#include <mutex>
+#include <chrono>
+#include <functional>
+#include <memory>
+#include <vector>
 #include <caf/all.hpp>
 #include <caf/config.hpp>
 #include <caf/io/all.hpp>
@@ -27,6 +29,17 @@ namespace caf::python {
 namespace py = pybind11;
 
 class py_config;
+struct CallbackState;
+struct LinkMailbox;
+
+struct LinkDeadline {
+    using Clock = std::chrono::steady_clock;
+    explicit LinkDeadline(int64_t ms) : end(Clock::now() + std::chrono::milliseconds(ms)) {}
+    double remaining() const {
+        return std::chrono::duration<double>(end - Clock::now()).count();
+    }
+    Clock::time_point end;
+};
 
 class py_context : public py_config {
   public:
@@ -45,19 +58,18 @@ class py_context : public py_config {
 
     // xstudio::utility::JsonStore process_non_specific_message(message &msg);
 
-    void
-    execute_event_callback(const caf::message &msg, const xstudio::utility::Uuid &callback_id);
     void erase_func(py::function &callback_func);
 
     void py_wait_for_xstudio_exit();
-    void stash_pending(mailbox_element_ptr ptr);  // SKF 0016
-    mailbox_element_ptr take_pending();           // SKF 0016
+    void cancel_exit_wait(bool background = false);
+    std::function<void()> prepare_exit_wait(bool background = false);
     py::tuple py_dequeue();
+    py::tuple dequeue_until(LinkDeadline deadline);
     py::tuple py_dequeue_with_timeout(xstudio::utility::absolute_receive_timeout timeout);
     xstudio::utility::Uuid py_add_message_callback(const py::args &xs);
     void py_remove_message_callback(const xstudio::utility::Uuid &id);
 
-    actor py_self() { return self_; }
+    actor py_self();
     actor py_remote() { return remote_; }
     actor py_spawn(const py::args &xs);
     actor py_remote_spawn(const py::args &xs);
@@ -72,52 +84,27 @@ class py_context : public py_config {
     bool connect_local(caf::actor actor);
     std::string host() { return host_; }
     uint16_t port() { return port_; }
-    void xstudio_down() { 
-      {
-        std::lock_guard l(mutex_);
-        remote_has_exited_ = true;
-      }
-      cv_.notify_one();
-    }
-
 
   public:
     std::string host_;
-    uint16_t port_;
+    uint16_t port_{0};
 
     void call_func();
 
-    // Caf is fussy about how systems are created and passed around. The
-    // python module might be running in an embedded python interpreter
-    // in the xstudio application in which case we want to use the caf
-    // system that already exists as part of the application. If this
-    // python module is being run external to an xstudio application,
-    // we need a local system. We create a local system anyway, but only
-    // use it if there isn't already an application level. See
-    // ActorSystemSingleton class for more.
-    actor_system py_local_system_;
-
-    // we use this reference, which either references py_local_system_
-    // or another (application provided system) that was started before
-    // the python module is instanced.
     actor_system &system_;
 
-    scoped_actor self_;
+    scoped_actor control_;
+    std::shared_ptr<LinkMailbox> mailbox_;
     actor remote_;
     actor embedded_python_actor_;
     actor exit_monitor_;
     py::function my_func;
 
-    bool remote_has_exited_;
-    std::mutex mutex_;
-    std::condition_variable cv_;
-
     caf::actor message_callback_handler_actor_;
-    std::map<xstudio::utility::Uuid, py::function> message_callback_funcs_;
-    std::mutex message_callback_mutex_;   // SKF 0017: guards the map above
-    // SKF 0016: non-response messages that arrived during a py_request wait;
-    // drained first by py_dequeue*. Guarded by the Python link lock.
-    std::deque<mailbox_element_ptr> pending_;
+    std::shared_ptr<CallbackState> callbacks_;
+    static bool shutdown_callbacks();
+    static void start_callbacks();
+    std::shared_ptr<CallbackState> retire_session();
     std::map<xstudio::utility::Uuid, py::object> plugin_registry_;
 };
 } // namespace caf::python

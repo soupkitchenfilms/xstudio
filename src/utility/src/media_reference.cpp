@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
+#include <charconv>
+#include <cstdlib>
+#include <limits>
 #include <regex>
+#include <string_view>
 
 #include <fmt/format.h>
 
@@ -14,25 +18,95 @@ using namespace fmt::literals;
 
 namespace xstudio::utility {
 
+namespace {
+
+// Keep offsets in the encoded URI so a change to the pattern preserves URI delimiters.
+struct SequencePath {
+    explicit SequencePath(const caf::uri &uri) : url(to_string(uri)) {
+        auto start = url.find(':') + 1;
+        if (url.compare(start, 2, "//") == 0)
+            start = url.find_first_of("/?#", start + 2);
+        if (start == std::string::npos)
+            start = url.size();
+        const auto end = url.find_first_of("?#", start);
+        encoded_start = start;
+        path = uri_decode(url.substr(start, end - start));
+    }
+
+    size_t offset(size_t decoded) const {
+        size_t pos = encoded_start;
+        while (decoded--)
+            pos += url[pos] == '%' ? 3 : 1;
+        return pos;
+    }
+
+    caf::uri replace(size_t begin, size_t end, const std::string &text) const {
+        auto value = url;
+        const auto start = offset(begin);
+        value.replace(start, offset(end) - start, text);
+        auto result = caf::make_uri(value);
+        if (!result)
+            throw XStudioError("Invalid URI " + value);
+        return *result;
+    }
+
+    std::string url;
+    std::string path;
+    size_t encoded_start;
+};
+
+std::optional<FrameList> parse_range(std::string_view range) {
+    const char *pos = range.data();
+    const char *end = pos + range.size();
+    auto number = [&](int &value) {
+        auto result = std::from_chars(pos, end, value);
+        pos = result.ptr;
+        return result.ec == std::errc{};
+    };
+    std::vector<FrameGroup> groups;
+    int64_t count = 0;
+    do {
+        int first, last, step = 1;
+        if (!number(first))
+            return {};
+        last = first;
+        if (pos != end && *pos == '-') {
+            ++pos;
+            if (!number(last) || last < first)
+                return {};
+            if (pos != end && *pos == 'x') {
+                ++pos;
+                if (!number(step) || step <= 0)
+                    return {};
+            }
+        }
+        const auto span = static_cast<int64_t>(last) - first;
+        count += span / step + 1;
+        if (span >= std::numeric_limits<int>::max() || count > std::numeric_limits<int>::max())
+            return {};
+        groups.emplace_back(first, last, step);
+        if (pos == end)
+            return FrameList(std::move(groups));
+    } while (*pos++ == ',');
+    return {};
+}
+
+} // namespace
+
 MediaReference::MediaReference(caf::uri uri, const bool container, const FrameRate &rate)
     : uri_(std::move(uri)), container_(container), timecode_("00:00:00:00") {
 
     if (not container_) {
-        // try and extract range from uri ?
-        const std::regex range_spec(R"(^.+?([,-\d]+)\{:.*$)", std::regex::optimize);
-        std::cmatch m;
-        std::string path = uri_to_posix_path(uri);
-
-        // this doesn't make sense...
-        // but I'm scared to change it..
-
-        if (std::regex_match(path.c_str(), m, range_spec) and not m[1].str().empty()) {
-            path        = std::regex_replace(path, std::regex(m[1].str()), "");
-            uri_        = posix_path_to_uri(path);
-            frame_list_ = FrameList(m[1].str());
-        } else {
-            // single frame not sequence
-            frame_list_ = FrameList("0");
+        SequencePath pattern(uri_);
+        const auto field = pattern.path.find("{:", pattern.path.rfind('/') + 1);
+        frame_list_ = FrameList("0");
+        if (field != std::string::npos) {
+            const auto begin = pattern.path.find_last_of("./_", field) + 1;
+            auto range = std::string_view(pattern.path).substr(begin, field - begin);
+            if (auto frames = parse_range(range)) {
+                frame_list_ = std::move(*frames);
+                uri_ = pattern.replace(begin, field, "");
+            }
         }
     }
 
@@ -220,18 +294,22 @@ std::optional<caf::uri> MediaReference::uri_from_frame(const int sequence_frame)
 
     try {
         // SKF patch 2026-07-17: heal legacy '{:00d}'/'{:0d}' patterns (saved
-        // by the old scanner) — fmt rejects zero width, so every frame of
+        // by the old scanner). fmt rejects zero width, so every frame of
         // such media failed to resolve. Treat as unpadded.
         static const std::regex broken_zero_pad(R"(\{:0?0d\})", std::regex::optimize);
-        auto pattern = std::regex_replace(
-            uri_decode(to_string(uri_)), broken_zero_pad, "{:01d}");
-
-        auto uri_str = uri_encode(fmt::format(fmt::runtime(pattern), sequence_frame));
-        auto _uri    = caf::make_uri(uri_str);
-        if (_uri)
-            return *_uri;
-        else
-            spdlog::warn("{} Invalid URI {}", __PRETTY_FUNCTION__, uri_str);
+        SequencePath pattern(uri_);
+        const auto first = pattern.path.find('{');
+        const auto last = pattern.path.rfind('}');
+        if (first == std::string::npos)
+            return uri_;
+        if (last == std::string::npos || last < first)
+            return {};
+        auto field = std::regex_replace(
+            pattern.path.substr(first, last - first + 1), broken_zero_pad, "{:01d}");
+        const int64_t magnitude = std::abs(static_cast<int64_t>(sequence_frame));
+        auto number = fmt::format(fmt::runtime(field), sequence_frame,
+                                  sequence_frame < 0 ? "-" : "", magnitude);
+        return pattern.replace(first, last + 1, uri_encode(number));
 
     } catch (std::exception &e) {
         spdlog::debug("{} {}", __PRETTY_FUNCTION__, e.what());

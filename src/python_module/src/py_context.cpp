@@ -7,39 +7,89 @@
 #include "xstudio/atoms.hpp"
 #include "xstudio/global/global_actor.hpp"
 
+#include <algorithm>
+#include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+
 #include "py_opaque.hpp"
 #include "py_config.hpp"
 #include "py_context.hpp"
 
 namespace caf::python {
 
+struct ExitState {
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool exited = false;
+    uint64_t cancellation[2] = {};
+
+    void finish() {
+        std::lock_guard lock(mutex);
+        exited = true;
+        changed.notify_all();
+    }
+};
+
+struct CallbackState {
+    explicit CallbackState(const py_config &config) : bindings(config.portable_bindings()) {}
+
+    const std::unordered_map<std::string, cpp_binding_ptr> bindings;
+    std::map<xstudio::utility::Uuid, py::function> functions;
+    std::mutex mutex;
+    std::condition_variable drained;
+    bool running = false;
+    bool closed = false;
+
+    void execute(const caf::message &msg, const xstudio::utility::Uuid &id);
+
+    void close() {
+        {
+            std::lock_guard lock(mutex);
+            closed = true;
+        }
+        decltype(functions) removed;
+        removed.swap(functions);
+    }
+
+    // A callback that never returns must not hang quit.
+    bool drain(std::chrono::steady_clock::time_point until) {
+        py::gil_scoped_release release;
+        std::unique_lock lock(mutex);
+        return drained.wait_until(lock, until, [this] { return !running; });
+    }
+};
+
+// Registration and shutdown run with the GIL. A detached actor owns its
+// state until execute has released the GIL and signalled completion.
+static std::vector<std::weak_ptr<CallbackState>> callback_states;
+static bool callbacks_stopped = false;
+
 class ExitMonitor: public caf::event_based_actor {
   public:
-    ExitMonitor(caf::actor_config &cfg, py_context *context)
-    : caf::event_based_actor(cfg), context_(context) {
+    ExitMonitor(caf::actor_config &cfg, std::shared_ptr<ExitState> state)
+    : caf::event_based_actor(cfg), state_(std::move(state)) {
 
         behavior_.assign(
             [=](node_down_msg &_msg) {
-                context_->xstudio_down();
+                state_->finish();
             });
     }
 
     ~ExitMonitor() override = default;
 
     caf::behavior behavior_;
-    py_context *context_;
+    std::shared_ptr<ExitState> state_;
 
     caf::behavior make_behavior() override { return behavior_; }
 };
 
-/* This actor receives event messages from actors (xstudio components) that
-Python plugins want to get messages from. It then sends the message back
-to the py_context object which has registered the python callback functions
-from the Python plugins, and executes the relevant callback function*/
+// The listener runs callbacks serially on its detached thread.
 class EventToPythonThreadLockerActor : public caf::event_based_actor {
   public:
-    EventToPythonThreadLockerActor(caf::actor_config &cfg, py_context *context)
-        : caf::event_based_actor(cfg), context_(context) {
+    EventToPythonThreadLockerActor(caf::actor_config &cfg, std::shared_ptr<CallbackState> state)
+        : caf::event_based_actor(cfg), state_(std::move(state)) {
 
         behavior_.assign(
             [=](xstudio::broadcast::broadcast_down_atom, const caf::actor_addr &actor) {
@@ -115,7 +165,7 @@ class EventToPythonThreadLockerActor : public caf::event_based_actor {
                         "Python event group callback - getting messages from unknown source.");
                 } else {
                     for (const auto &id : p->second) {
-                        context_->execute_event_callback(_msg, id);
+                        state_->execute(_msg, id);
                     }
                 }
             });
@@ -124,7 +174,7 @@ class EventToPythonThreadLockerActor : public caf::event_based_actor {
     ~EventToPythonThreadLockerActor() override = default;
 
     caf::behavior behavior_;
-    py_context *context_;
+    std::shared_ptr<CallbackState> state_;
     std::map<caf::actor_addr, std::vector<xstudio::utility::Uuid>> actor_to_callback_uuid_;
 
     caf::behavior make_behavior() override { return behavior_; }
@@ -145,20 +195,204 @@ template <class... Ts> void set_py_exception(Ts &&...xs) {
     throw std::runtime_error(oss.str().c_str());
 }
 
+struct LinkMailbox {
+    using Clock = std::chrono::steady_clock;
+    using Deadline = std::optional<Clock::time_point>;
+
+    explicit LinkMailbox(actor_system &system) : self(system), handle(self) {}
+
+    static inline std::vector<std::weak_ptr<LinkMailbox>> sessions;
+    static std::shared_ptr<LinkMailbox> open(actor_system &system) {
+        if (callbacks_stopped)
+            throw std::runtime_error("Python links have stopped");
+        auto box = std::make_shared<LinkMailbox>(system);
+        sessions.erase(std::remove_if(sessions.begin(), sessions.end(),
+                                      [](const auto &entry) { return entry.expired(); }),
+                       sessions.end());
+        sessions.push_back(box);
+        return box;
+    }
+
+    const std::shared_ptr<ExitState> exit_state = std::make_shared<ExitState>();
+    scoped_actor self;
+    const actor handle;
+    const xstudio::utility::Uuid wake = xstudio::utility::Uuid::generate();
+    std::timed_mutex mutex;
+    std::condition_variable_any changed;
+    bool reading = false;
+    bool closed = false;
+    size_t writers = 0;
+    uint64_t next_marker = 0;
+    uint64_t seen_marker = 0;
+    std::deque<mailbox_element_ptr> events;
+    std::map<uint64_t, mailbox_element_ptr> replies;
+
+    void close() {
+        exit_state->finish();
+        std::lock_guard lock(mutex);
+        closed = true;
+        if (reading)
+            anon_mail(wake).send(handle);
+        changed.notify_all();
+    }
+
+    std::unique_lock<std::timed_mutex> admit(Deadline deadline) {
+        std::unique_lock lock(mutex, std::defer_lock);
+        if (deadline)
+            lock.try_lock_until(*deadline);
+        else
+            lock.lock();
+        return lock;
+    }
+
+    template <typename F> void write(F operation, Deadline deadline = {}) {
+        auto lock = admit(deadline);
+        if (!lock)
+            throw std::runtime_error("Dequeue timeout");
+        if (reading) {
+            ++writers;
+            anon_mail(wake).send(handle);
+            auto ready = [this] { return !reading || closed; };
+            if (deadline)
+                changed.wait_until(lock, *deadline, ready);
+            else
+                changed.wait(lock, ready);
+            --writers;
+            changed.notify_all();
+        }
+        if (closed)
+            throw std::runtime_error("Link disconnected");
+        if (deadline && Clock::now() >= *deadline)
+            throw std::runtime_error("Dequeue timeout");
+        operation();
+    }
+
+    void route(mailbox_element_ptr ptr) {
+        if (ptr->mid.is_response()) {
+            auto entry = replies.find(ptr->mid.request_id().integer_value());
+            if (entry == replies.end())
+                return;
+            entry->second = std::move(ptr);
+        } else if (ptr->content().size() >= 1 &&
+                   ptr->content().match_element<xstudio::utility::Uuid>(0) &&
+                   ptr->content().get_as<xstudio::utility::Uuid>(0) == wake) {
+            if (ptr->content().size() == 2 && ptr->content().match_element<uint64_t>(1))
+                seen_marker = ptr->content().get_as<uint64_t>(1);
+        } else {
+            if (events.size() == 10000)
+                events.pop_front();
+            events.push_back(std::move(ptr));
+        }
+    }
+
+    mailbox_element_ptr receive(std::optional<uint64_t> wanted, Deadline deadline) {
+        bool first = true;
+        std::optional<uint64_t> marker;
+        for (;;) {
+            auto lock = admit(deadline);
+            if (!lock)
+                return nullptr;
+            if (closed)
+                throw std::runtime_error("Link disconnected");
+            if (wanted) {
+                auto &reply = replies.at(*wanted);
+                if (reply)
+                    return std::move(reply);
+            } else if (!events.empty()) {
+                auto event = std::move(events.front());
+                events.pop_front();
+                return event;
+            }
+            if (first && !wanted && deadline && Clock::now() >= *deadline) {
+                if (reading || writers || !self->has_next_message())
+                    return nullptr;
+                // A private message marks the end of the non-blocking poll.
+                marker = ++next_marker;
+                anon_mail(wake, *marker).send(handle);
+            }
+            if (marker) {
+                if (seen_marker >= *marker || reading || writers || !self->has_next_message())
+                    return nullptr;
+            } else if (!first && deadline && Clock::now() >= *deadline) {
+                return nullptr;
+            }
+            first = false;
+            if (reading || writers) {
+                if (deadline)
+                    changed.wait_until(lock, *deadline);
+                else
+                    changed.wait(lock);
+                continue;
+            }
+            if (self->has_next_message()) {
+                auto ptr = self->next_message();
+                if (!ptr)
+                    continue;
+                route(std::move(ptr));
+                changed.notify_all();
+                continue;
+            }
+            // One thread waits on CAF. A sender wakes it before using self.
+            reading = true;
+            lock.unlock();
+            auto finished = xstudio::utility::make_scope_guard([&] {
+                lock.lock();
+                reading = false;
+                changed.notify_all();
+            });
+            if (deadline) {
+                auto remaining = *deadline - Clock::now();
+                if (remaining > Clock::duration::zero())
+                    self->await_data(std::chrono::high_resolution_clock::now() + remaining);
+            } else {
+                self->await_data();
+            }
+        }
+    }
+};
+
+bool py_context::shutdown_callbacks() {
+    callbacks_stopped = true;
+    for (const auto &entry : LinkMailbox::sessions)
+        if (auto box = entry.lock())
+            box->close();
+    std::vector<std::shared_ptr<CallbackState>> states;
+    for (const auto &entry : callback_states)
+        if (auto state = entry.lock())
+            states.push_back(std::move(state));
+    for (const auto &state : states)
+        state->close();
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    bool drained     = true;
+    for (const auto &state : states)
+        drained = state->drain(until) && drained;
+    return drained;
+}
+
+void py_context::start_callbacks() { callbacks_stopped = false; }
+
+// The singleton borrows its fallback system. It must outlive every Link,
+// including a Link whose last Python reference is held by its own listener.
+static actor_system &link_system(int argc, char **argv) {
+    // Never destroyed: CAF's destructor waits for actors that a live Link
+    // keeps running, which would hang exit.
+    static auto &config   = *new py_config(argc, argv);
+    static auto &fallback = *new actor_system(config);
+    return xstudio::utility::ActorSystemSingleton::actor_system_ref(fallback);
+}
+
 py_context::py_context(int argc, char **argv)
     : py_config(argc, argv),
-      py_local_system_(*this),
-      system_(xstudio::utility::ActorSystemSingleton::actor_system_ref(py_local_system_)),
-      self_(system_),
-      remote_() {}
+      system_(link_system(argc, argv)),
+      control_(system_),
+      mailbox_(LinkMailbox::open(system_)) {}
 
 py_context::~py_context() {
-    // shutdown system
-    if (exit_monitor_) {
-        self_->send_exit(exit_monitor_, caf::exit_reason::user_shutdown);
-    }
-    disconnect();
+    if (auto callbacks = retire_session())
+        callbacks->close();
 }
+
+actor py_context::py_self() { return mailbox_->handle; }
 
 std::optional<message> py_context::py_build_message(const py::args &xs, int skip_args) {
     if (xs.size() < 2) {
@@ -215,8 +449,11 @@ void py_context::py_send(const py::args &xs) {
     auto i    = xs.begin();
     auto dest = (*i).cast<actor>();
     auto msg  = py_build_message(xs);
-    if (msg)
-        self_->mail(*msg).send(dest);
+    if (msg) {
+        auto box = mailbox_;
+        py::gil_scoped_release release;
+        box->write([&] { box->self->mail(*msg).send(dest); });
+    }
 }
 
 caf::actor py_context::py_spawn(const py::args &xs) {
@@ -291,27 +528,26 @@ void py_context::erase_func(py::function &callback_func) {
     }
 }
 
-void py_context::execute_event_callback(
+void CallbackState::execute(
     const caf::message &msg, const xstudio::utility::Uuid &callback_id) {
 
+    {
+        std::lock_guard lock(mutex);
+        if (closed)
+            return;
+        running = true;
+    }
+    auto finished = xstudio::utility::make_scope_guard([this] {
+        std::lock_guard lock(mutex);
+        running = false;
+        drained.notify_all();
+    });
+    py::gil_scoped_acquire gil;
     try {
-
-        // acquire the GIL!
-        py::gil_scoped_acquire gil;
-
-        // SKF 0017: look the callback up UNDER the map mutex, after the GIL
-        // (register/remove run on Python threads that already hold the GIL
-        // and take the same mutex, so the order GIL -> mutex is consistent).
-        // The old lookup ran on the scheduler thread before the GIL with no
-        // lock at all, racing every register/remove.
-        py::function callback_func;
-        {
-            std::lock_guard<std::mutex> lk(message_callback_mutex_);
-            auto p = message_callback_funcs_.find(callback_id);
-            if (p == message_callback_funcs_.end())
-                return;
-            callback_func = p->second;
-        }
+        auto entry = functions.find(callback_id);
+        if (entry == functions.end())
+            return;
+        py::function callback_func = entry->second;
 
         // build our CAF message data into a python tuple
         py::tuple result(msg.size());
@@ -319,8 +555,8 @@ void py_context::execute_event_callback(
             auto tid = msg.type_at(i);
             if (auto meta_obj = detail::global_meta_object(tid);
                 not meta_obj.type_name.empty()) {
-                auto kvp = portable_bindings().find(std::string(meta_obj.type_name));
-                if (kvp == portable_bindings().end()) {
+                auto kvp = bindings.find(std::string(meta_obj.type_name));
+                if (kvp == bindings.end()) {
                     set_py_exception(
                         R"(Unable to add element of type B ")",
                         std::string(meta_obj.type_name),
@@ -356,29 +592,14 @@ void py_context::execute_event_callback(
 
 py::tuple py_context::py_request(const py::args &xs) {
 
-    // this is called from Connection Python class.
-    //
-    // SKF 0016 (rebased onto upstream's inline request/response, #347):
-    // the Python Connection holds its FIFO-fair link lock for the whole call,
-    // so only ONE thread ever touches self_ (a non-thread-safe scoped_actor)
-    // at a time. That is what makes it safe to RELEASE THE GIL while we block
-    // in await_data below. Holding the GIL here (upstream) freezes every
-    // other Python thread in the process for the duration of any request —
-    // in the embedded interpreter that serialises menu/hotkey callbacks
-    // behind background API traffic, and they fire late against a stale
-    // selection. (Upstream's note about lock-ups when re-acquiring the GIL is
-    // the unserialised case: two threads racing self_.)
-    //
-    // Non-response messages that arrive while we wait (broadcasts, events
-    // the Connection has joined) are STASHED for py_dequeue*, not dropped.
-    // Stale responses (to requests that already timed out) are discarded.
-
     if (xs.size() < 2) {
         set_py_exception("Too few arguments to call CAF.request");
         return py::tuple{};
     }
-    auto i                    = xs.begin();
-    auto timeout_milliseconds = (*i).cast<int64_t>();
+    auto i = xs.begin();
+    auto deadline = py::isinstance<LinkDeadline>(*i)
+                        ? (*i).cast<LinkDeadline>().end
+                        : LinkDeadline((*i).cast<int64_t>()).end;
     ++i;
     auto dest = (*i).cast<actor>();
     auto msg  = py_build_message(xs, 2);
@@ -386,37 +607,24 @@ py::tuple py_context::py_request(const py::args &xs) {
     if (!msg)
         return py::tuple{};
 
-    // send the request - this gives us a message id which we use to
-    // retrieve the result from the mailbox.
-    auto reqhan       = self_->request(dest, caf::infinite, *msg);
-    const auto wanted = reqhan.id().request_id().integer_value();
-
-    mailbox_element_ptr found = nullptr;
+    auto box = mailbox_;
+    mailbox_element_ptr found;
     {
         py::gil_scoped_release release;
-        const auto deadline = std::chrono::high_resolution_clock::now() +
-                              std::chrono::milliseconds(timeout_milliseconds);
-        while (!found) {
-            mailbox_element_ptr ptr = nullptr;
-            if (self_->has_next_message()) {
-                ptr = self_->next_message();
-            } else {
-                if (!self_->await_data(deadline))
-                    break; // timed out
-                ptr = self_->next_message();
-            }
-            if (!ptr)
-                continue;
-            if (ptr->mid.is_response()) {
-                if (ptr->mid.request_id().integer_value() == wanted)
-                    found = std::move(ptr);
-                // else: a late reply to a request that already timed out
-            } else {
-                stash_pending(std::move(ptr));
-            }
-        }
+        uint64_t wanted = 0;
+        box->write([&] {
+            auto request = box->self->request(dest, caf::infinite, *msg);
+            wanted = request.id().request_id().integer_value();
+            box->replies.emplace(wanted, nullptr);
+        }, deadline);
+        auto forget = xstudio::utility::make_scope_guard([&] {
+            std::lock_guard lock(box->mutex);
+            box->replies.erase(wanted);
+        });
+        found = box->receive(wanted, deadline);
     }
-
+    if (box != mailbox_)
+        throw std::runtime_error("Link disconnected");
     if (!found) {
         set_py_exception(R"(Dequeue timeout)");
         return py::tuple{};
@@ -428,26 +636,24 @@ py::tuple py_context::py_request(const py::args &xs) {
     return tuple_from_message(found->mid, found->sender, std::move(found->content()));
 }
 
-void py_context::stash_pending(mailbox_element_ptr ptr) {
-    // bounded: a Connection that never dequeues must not grow this forever
-    static constexpr size_t max_pending = 10000;
-    if (pending_.size() >= max_pending)
-        pending_.pop_front();
-    pending_.push_back(std::move(ptr));
+std::function<void()> py_context::prepare_exit_wait(bool background) {
+    auto state = mailbox_->exit_state;
+    std::lock_guard lock(state->mutex);
+    return [state, background, generation = state->cancellation[background]] {
+        py::gil_scoped_release release;
+        std::unique_lock lock(state->mutex);
+        state->changed.wait(lock, [&] {
+            return state->exited || state->cancellation[background] != generation;
+        });
+    };
 }
 
-mailbox_element_ptr py_context::take_pending() {
-    if (pending_.empty())
-        return nullptr;
-    mailbox_element_ptr ptr = std::move(pending_.front());
-    pending_.pop_front();
-    return ptr;
-}
+void py_context::py_wait_for_xstudio_exit() { prepare_exit_wait()(); }
 
-void py_context::py_wait_for_xstudio_exit() {
-    py::gil_scoped_release release;
-    std::unique_lock lk(mutex_);
-    cv_.wait(lk, [this]{ return remote_has_exited_; });
+void py_context::cancel_exit_wait(bool background) {
+    std::lock_guard lock(mailbox_->exit_state->mutex);
+    ++mailbox_->exit_state->cancellation[background];
+    mailbox_->exit_state->changed.notify_all();
 }
 
 #ifdef __GNUC__ // Check if GCC compiler is being used
@@ -462,7 +668,9 @@ void py_context::py_send_exit(const py::args &xs) {
     auto i    = xs.begin();
     auto dest = (*i).cast<actor>();
     ++i;
-    self_->send_exit(dest, caf::exit_reason::user_shutdown);
+    auto box = mailbox_;
+    py::gil_scoped_release release;
+    box->write([&] { box->self->send_exit(dest, caf::exit_reason::user_shutdown); });
 }
 
 py::tuple py_context::tuple_from_message(
@@ -516,44 +724,34 @@ py::tuple py_context::tuple_from_message(
 }
 
 py::tuple py_context::py_dequeue() {
-    mailbox_element_ptr ptr = take_pending();
-
-    if (!ptr) {
-        // SKF 0016: blocking mailbox waits must NOT hold the GIL (see
-        // py_request). Mailbox access is serialised by the Python-side
-        // Connection link lock.
+    auto box = mailbox_;
+    mailbox_element_ptr ptr;
+    {
         py::gil_scoped_release release;
-
-        if (self_->has_next_message())
-            ptr = self_->next_message();
-
-        while (!ptr) {
-            self_->await_data();
-            ptr = self_->next_message();
-        }
+        ptr = box->receive({}, {});
     }
+    if (box != mailbox_)
+        throw std::runtime_error("Link disconnected");
     return tuple_from_message(ptr->mid, ptr->sender, std::move(ptr->content()));
 }
 
 py::tuple
 py_context::py_dequeue_with_timeout(xstudio::utility::absolute_receive_timeout timeout) {
-    mailbox_element_ptr ptr = take_pending();
+    auto remaining = timeout.value() - decltype(timeout)::clock_type::now();
+    LinkDeadline deadline(0);
+    deadline.end += remaining;
+    return dequeue_until(deadline);
+}
 
-    if (!ptr) {
-        // SKF 0016: see py_dequeue — never hold the GIL while blocked.
+py::tuple py_context::dequeue_until(LinkDeadline deadline) {
+    auto box = mailbox_;
+    mailbox_element_ptr ptr;
+    {
         py::gil_scoped_release release;
-
-        if (self_->has_next_message()) {
-            ptr = self_->next_message();
-        }
-
-        while (!ptr) {
-            if (!self_->await_data(timeout.value()))
-                break;
-            ptr = self_->next_message();
-        }
+        ptr = box->receive({}, deadline.end);
     }
-
+    if (box != mailbox_)
+        throw std::runtime_error("Link disconnected");
     if (!ptr) {
         set_py_exception(R"(Dequeue timeout)");
         return py::tuple{};
@@ -569,6 +767,9 @@ xstudio::utility::Uuid py_context::py_add_message_callback(const py::args &xs) {
 
     xstudio::utility::Uuid uuid = xstudio::utility::Uuid::generate();
 
+    if (callbacks_stopped)
+        throw std::runtime_error("Python callbacks have stopped");
+
     if (xs.size() == 2) {
 
         auto i = xs.begin();
@@ -581,23 +782,20 @@ xstudio::utility::Uuid py_context::py_add_message_callback(const py::args &xs) {
         // spawn a listener actor to receive the event messages. THis will
         // run the Python callback (after acquiring the GIL)
         if (!message_callback_handler_actor_) {
-            // SKF 0017: DETACHED. Every Python plugin callback (menu clicks,
-            // hotkeys, attribute events) runs serially on this actor. As a
-            // scheduled actor it shared the 128-thread pool with the media
-            // readers, which decode EXR inline: a read-ahead storm left this
-            // mailbox unserviced for tens of seconds while the native UI
-            // stayed fluid (upstream #332) — clicks then fired late, against
-            // whatever was selected by then. A detached actor owns a thread.
+            // Keep callback delivery independent of the media reader pool.
+            callbacks_ = std::make_shared<CallbackState>(*this);
+            callback_states.erase(
+                std::remove_if(callback_states.begin(), callback_states.end(),
+                               [](const auto &entry) { return entry.expired(); }),
+                callback_states.end());
+            callback_states.push_back(callbacks_);
             message_callback_handler_actor_ =
-                self_->spawn<EventToPythonThreadLockerActor, caf::detached>(this);
+                system_.spawn<EventToPythonThreadLockerActor, caf::detached>(callbacks_);
         }
 
         // here we store the python function object - the callback in the Python
         // code
-        {
-            std::lock_guard<std::mutex> lk(message_callback_mutex_);
-            message_callback_funcs_[uuid] = callback_func;
-        }
+        callbacks_->functions[uuid] = callback_func;
 
         // here we message our 'watcher'. It will join the event group of
         // the 'remote_actor' and when it gets event messages from that actor
@@ -617,30 +815,33 @@ void py_context::py_remove_message_callback(const xstudio::utility::Uuid &id) {
     if (message_callback_handler_actor_) {
         anon_mail(id).send(message_callback_handler_actor_);
     }
-    bool found = false;
-    {
-        std::lock_guard<std::mutex> lk(message_callback_mutex_);
-        auto p = message_callback_funcs_.find(id);
-        if (p != message_callback_funcs_.end()) {
-            message_callback_funcs_.erase(p);
-            found = true;
-        }
-    }
-    if (!found) {
+    if (!callbacks_ || !callbacks_->functions.erase(id)) {
         throw std::runtime_error(
             "py_remove_message_callback - callback handler ID not recognised.");
     }
 }
 
-void py_context::disconnect() {
+std::shared_ptr<CallbackState> py_context::retire_session() {
+    mailbox_->close();
+    if (exit_monitor_)
+        control_->send_exit(exit_monitor_, caf::exit_reason::user_shutdown);
+    exit_monitor_ = actor();
+    if (message_callback_handler_actor_)
+        control_->send_exit(message_callback_handler_actor_, caf::exit_reason::user_shutdown);
+    message_callback_handler_actor_ = actor();
+    return std::move(callbacks_);
+}
 
-    host_                  = "";
-    port_                  = 0;
-    remote_                = actor();
-    embedded_python_actor_ = caf::actor();
-    self_->send_exit(message_callback_handler_actor_, caf::exit_reason::user_shutdown);
-    message_callback_handler_actor_ = caf::actor();
-    message_callback_funcs_.clear();
+void py_context::disconnect() {
+    host_.clear();
+    port_ = 0;
+    remote_ = actor();
+    embedded_python_actor_ = actor();
+    auto callbacks = retire_session();
+    if (!callbacks_stopped)
+        mailbox_ = LinkMailbox::open(system_);
+    if (callbacks)
+        callbacks->close();
 }
 
 bool py_context::connect_remote(std::string host, uint16_t port) {
@@ -650,7 +851,7 @@ bool py_context::connect_remote(std::string host, uint16_t port) {
     embedded_python_actor_ =
         system_.registry().template get<caf::actor>(xstudio::embedded_python_registry);
 
-    exit_monitor_ = system_.spawn<ExitMonitor>(this);
+    exit_monitor_ = system_.spawn<ExitMonitor>(mailbox_->exit_state);
 
     auto actor = system_.middleman().remote_actor(host, port);
     if (actor) {
@@ -658,7 +859,6 @@ bool py_context::connect_remote(std::string host, uint16_t port) {
         host_   = host;
         port_   = port;
         system_.monitor(remote_.node(), caf::actor_cast<caf::actor_addr>(exit_monitor_));
-        remote_has_exited_ = false;
     }
     return static_cast<bool>(actor);
 }

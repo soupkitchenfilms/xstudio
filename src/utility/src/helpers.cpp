@@ -26,6 +26,7 @@
 #include <reproc++/reproc.hpp>*/
 
 #include "xstudio/utility/frame_list.hpp"
+#include "xstudio/utility/media_reference.hpp"
 #include "xstudio/utility/helpers.hpp"
 #include "xstudio/utility/sequence.hpp"
 #include "xstudio/utility/string_helpers.hpp"
@@ -479,22 +480,13 @@ xstudio::utility::uri_framelist_as_sequence(const caf::uri &uri, const FrameList
     if (frame_list.empty())
         uris.push_back(uri);
     else {
+        const MediaReference reference(uri, frame_list);
         auto fl = frame_list.frames();
         uris.reserve(fl.size());
         for (const auto i : fl) {
-            auto new_uri = caf::make_uri(
-                uri_encode(fmt::format(fmt::runtime(uri_decode(to_string(uri))), i)));
-            if (not new_uri) {
-                spdlog::warn(
-                    "{} {} {}",
-                    to_string(uri),
-                    uri_decode(to_string(uri)),
-                    uri_encode(fmt::format(fmt::runtime(uri_decode(to_string(uri))), i)));
-                throw std::runtime_error(
-                    "Invalid uri " +
-                    uri_encode(fmt::format(fmt::runtime(uri_decode(to_string(uri))), i)));
-            }
-
+            auto new_uri = reference.uri_from_frame(i);
+            if (!new_uri)
+                throw std::runtime_error("Invalid frame URI for " + to_string(uri));
             uris.push_back(*new_uri);
         }
     }
