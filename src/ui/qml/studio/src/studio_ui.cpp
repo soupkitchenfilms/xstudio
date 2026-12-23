@@ -56,8 +56,11 @@ StudioUI::~StudioUI() {
 
 void StudioUI::publishHotkeyFocus() {
     // While another app is active (a Stream Deck press, say), keep the last
-    // snapshot so named hotkeys still reach their owners.
-    if (QGuiApplication::applicationState() != Qt::ApplicationActive)
+    // snapshot so named hotkeys still reach their owners. Focus can leave the
+    // window before the application state changes, so a null focus window
+    // keeps the snapshot too.
+    if (QGuiApplication::applicationState() != Qt::ApplicationActive ||
+        !QGuiApplication::focusWindow())
         return;
 
     for (const auto &connection : focus_connections_)
