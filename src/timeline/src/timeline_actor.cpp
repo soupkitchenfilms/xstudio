@@ -3955,17 +3955,17 @@ void TimelineActor::export_otio_as_string(caf::typed_response_promise<std::strin
                                 if (local.rate() != mr.rate())
                                     throw std::runtime_error("Source playback rates differ for " + local_path);
                                 if (mr.rate().count() <= 0 || mr.frame_count() <= 0)
-                                    throw std::runtime_error("Missing source timing for " + local_path);
+                                    throw OfflineClip("Missing source timing for " + local_path);
                                 const auto fps = mr.rate().to_fps();
                                 const auto origin = citem.available_frame_start();
                                 if (!origin)
-                                    throw std::runtime_error("Missing clip range for " + local_path);
+                                    throw OfflineClip("Missing clip range for " + local_path);
                                 const auto offset = citem.trimmed_frame_start().duration() - origin->duration();
                                 const double ticks_per_frame = mr.rate().count();
                                 auto trim = offset.count() / ticks_per_frame;
                                 const auto length = citem.trimmed_frame_duration().duration().count() / ticks_per_frame;
                                 if (trim < 0 || length < 0 || trim + length > local.frame_count())
-                                    throw std::runtime_error("Edit outside local source " + local_path);
+                                    throw OfflineClip("Edit outside local source " + local_path);
                                 double start = mr.timecode().total_frames();
                                 int64_t duration = mr.frame_count();
                                 if (mr.container()) {
