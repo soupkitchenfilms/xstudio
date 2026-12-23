@@ -244,9 +244,11 @@ struct LinkMailbox {
 
     std::unique_lock<std::timed_mutex> admit(Deadline deadline) {
         std::unique_lock lock(mutex, std::defer_lock);
-        if (deadline)
-            lock.try_lock_until(*deadline);
-        else
+        // Callers treat a lock that is not owned as a timeout.
+        if (deadline) {
+            if (!lock.try_lock_until(*deadline))
+                return lock;
+        } else
             lock.lock();
         return lock;
     }
