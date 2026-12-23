@@ -329,47 +329,19 @@ struct CopyFile {
     struct stat copy{}, original{};
 };
 
-bool same_contents(const CopyFile &file, double tolerance) {
-    if (!S_ISREG(file.original.st_mode) || file.copy.st_size != file.original.st_size ||
-        std::fabs(std::difftime(file.copy.st_mtime, file.original.st_mtime)) > tolerance)
-        return false;
-
-    using Pair = std::pair<FileIdentity, FileIdentity>;
-    static std::mutex mutex;
-    static std::set<Pair> verified;
-    const Pair identities{file_identity(file.copy), file_identity(file.original)};
-    {
-        std::lock_guard lock(mutex);
-        if (verified.count(identities))
-            return true;
-    }
-
-    using Handle = std::unique_ptr<std::FILE, decltype(&std::fclose)>;
-    Handle a(std::fopen(file.local.c_str(), "rb"), std::fclose);
-    Handle b(std::fopen(file.source.c_str(), "rb"), std::fclose);
-    auto matches = [](const Handle &handle, const FileIdentity &identity) {
-        struct stat st;
-        return handle && ::fstat(::fileno(handle.get()), &st) == 0 &&
-               file_identity(st) == identity;
+// Size and modification time, as the localiser preserves them. Reading both
+// files in full would pull every copied file from the NAS at each launch.
+bool same_file(const CopyFile &file, double tolerance) {
+    const auto seconds = [](const struct stat &st) {
+#ifdef __APPLE__
+        const auto modified = st.st_mtimespec;
+#else
+        const auto modified = st.st_mtim;
+#endif
+        return double(modified.tv_sec) + double(modified.tv_nsec) * 1e-9;
     };
-    if (!matches(a, identities.first) || !matches(b, identities.second))
-        return false;
-    std::array<char, 65536> left, right;
-    for (off_t remaining = file.copy.st_size; remaining > 0;) {
-        const size_t size = std::min<off_t>(remaining, left.size());
-        if (std::fread(left.data(), 1, size, a.get()) != size ||
-            std::fread(right.data(), 1, size, b.get()) != size ||
-            std::memcmp(left.data(), right.data(), size))
-            return false;
-        remaining -= size;
-    }
-    if (!matches(a, identities.first) || !matches(b, identities.second))
-        return false;
-    std::lock_guard lock(mutex);
-    if (verified.size() >= 65536)
-        verified.erase(verified.begin());
-    verified.insert(identities);
-    return true;
+    return S_ISREG(file.original.st_mode) && file.copy.st_size == file.original.st_size &&
+           std::fabs(seconds(file.copy) - seconds(file.original)) <= tolerance;
 }
 
 bool unchanged(const CopyFile &file) {
@@ -421,7 +393,7 @@ caf::uri local_copy(const MediaReference &mr, bool verify) {
         return posix_path_to_uri(mapped(path));
     for (auto &file : files) {
         file.source = forward_remap_file_path(file.source);
-        if (!stat_of(file.source, &file.original) || !same_contents(file, snap->mtime_tolerance))
+        if (!stat_of(file.source, &file.original) || !same_file(file, snap->mtime_tolerance))
             return {};
     }
     if (!std::all_of(files.begin(), files.end(), unchanged))
