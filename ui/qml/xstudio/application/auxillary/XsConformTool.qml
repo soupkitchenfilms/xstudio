@@ -622,7 +622,7 @@ Item{
                     onActivated: (menuContext) =>  conformSelectionTimeline(text, menuContext.theTimeline.timelineSelection.selectedIndexes)
                 }
 
-                // SKF 0019: re-enabled; backed by /core/conform/conform_sibling_count
+                // Re-enabled; backed by /core/conform/conform_sibling_count
                 XsMenuModelItem {
                     text: nameRole
                     menuItemType: "button"

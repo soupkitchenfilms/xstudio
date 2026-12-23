@@ -654,7 +654,7 @@ void process_item(
                 auto ometadata = nlohmann::json::parse(ii->to_json_string(&err, {}, 0));
                 if (ometadata.count("metadata"))
                     metadata = JsonStore(ometadata.at("metadata"));
-                // SKF 0019: clip effects (LinearTimeWarp, FreezeFrame, editorial
+                // Clip effects (LinearTimeWarp, FreezeFrame, editorial
                 // transform effects from an AAF) used to be discarded with the
                 // rest of the OTIO body. Keep them on the clip's props so conform
                 // tools can see what editorial did, even though the timeline
@@ -836,7 +836,7 @@ void process_item(
                 media_lookup,
                 timeline_rate);
         } else if (auto tr = dynamic_cast<otio::Transition *>(&(*i))) {
-            // SKF 0019: transitions have no timeline item type; they used to fall
+            // Transitions have no timeline item type; they used to fall
             // off the end of this chain SILENTLY. Say so, per item.
             spdlog::warn(
                 "OTIO import: DROPPED transition '{}' ({}) in {:.3f}s / out {:.3f}s - xStudio "

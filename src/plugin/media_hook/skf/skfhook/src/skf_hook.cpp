@@ -44,7 +44,7 @@ struct ShowRule {
     std::string ocio_comp;
     std::string ocio_encode;
     std::string ocio_view;   // review view for scene-linear media -> automatic_view
-    // SKF 0028: per-show review settings (utils/show_ocio <- <show>/LUTS/show_ocio.json)
+    // Per-show review settings (utils/show_ocio <- <show>/LUTS/show_ocio.json)
     std::string ocio_review;  // xStudio-only show config, wins over comp/encode
     std::string review_view;  // view when the show config is in use
     std::string exr_input;    // input_colorspace candidates for EXRs
@@ -69,7 +69,7 @@ using FileIdentity = decltype(file_identity(std::declval<const struct stat &>())
 struct Config {
     FileIdentity identity{};
     std::string base_ocio;
-    std::string studio_ocio;        // SKF 0028: stock studio config for every show without one
+    std::string studio_ocio;        // stock studio config for every show without one
     std::string studio_view;        // its view for scene-linear media (stock displays default to Raw)
     std::string default_exr_input;  // EXRs that match no show
     std::vector<ShowRule> shows;
@@ -480,7 +480,7 @@ class SKFMediaHook : public MediaHook {
             block["input_colorspace"] = "Raw:Utility - Raw:raw";
         } else {
             block["working_space"] = "scene_linear";
-            // SKF 0028: the show's plate space (ACEScg for some shows, every other show and
+            // The show's plate space (ACEScg for some shows, every other show and
             // unmatched media the studio default ACES2065-1); ACEScg only when
             // the JSON predates both keys.
             const std::string &exr_in = show && !show->exr_input.empty() ? show->exr_input

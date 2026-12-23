@@ -269,7 +269,7 @@ XsGradientRectangle {
         anchors.fill: parent
         hoverEnabled: true
         onClicked: {
-            // SKF 0031: with no timeline (a playlist on view) the click used to
+            // With no timeline (a playlist on view) the click used to
             // point the viewer at an invalid index and blank it
             if(!isPlayheadActive && theTimeline.have_timeline) {
 

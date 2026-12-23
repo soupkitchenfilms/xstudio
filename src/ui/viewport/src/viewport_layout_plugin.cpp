@@ -262,7 +262,7 @@ ViewportLayoutPlugin::python_layout_data_to_ours(
                 python_data["transforms"].size() == image_count) {
                 for (const auto &v : python_data["transforms"]) {
                     if (v.is_array() && v.size() == 16) {
-                        // SKF 0019: full row-major 4x4 from python
+                        // Full row-major 4x4 from python
                         Imath::M44f m;
                         for (int r = 0; r < 4; ++r)
                             for (int c = 0; c < 4; ++c)

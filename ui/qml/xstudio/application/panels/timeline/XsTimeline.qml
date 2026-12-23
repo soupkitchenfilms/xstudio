@@ -1494,8 +1494,8 @@ Rectangle {
         onActivated: updateItemSelectionHorizontal(-1, 0)
     }
 
-    // SKF: stock bindings were Alt+DOWN / Alt+UP — remapped to Ctrl+Alt so
-    // Alt+Up/Down are free for Soupkitchen "Version Up/Down" (Nuke parity).
+    // Stock bindings were Alt+DOWN / Alt+UP; remapped to Ctrl+Alt so
+    // Alt+Up/Down are free for "Version Up/Down".
     XsHotkey {
         id: expand_both_hotkey
         context: hotkey_area_id

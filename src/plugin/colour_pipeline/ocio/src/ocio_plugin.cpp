@@ -696,7 +696,7 @@ std::string OCIOColourPipeline::view_for_source(
     }
 
     // The candidate view (automatic_view, override_view or shared settings)
-    // may not exist under the display it will be paired with — OCIO then
+    // may not exist under the display it will be paired with; OCIO then
     // fails DisplayViewTransform ("Display color space name is unspecified")
     // and the image is shown un-managed. Fall back to the display's own
     // default view instead.

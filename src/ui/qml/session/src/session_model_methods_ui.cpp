@@ -1710,7 +1710,7 @@ void SessionModel::setViewportCurrentMediaContainerIndex(const QModelIndex &inde
 
     try {
 
-        // SKF 0031: an invalid index would clear the viewed container (blank viewer)
+        // An invalid index would clear the viewed container (blank viewer)
         if (not index.isValid())
             return;
 

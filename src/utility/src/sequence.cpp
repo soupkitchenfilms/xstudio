@@ -161,8 +161,8 @@ struct DefaultSequenceHelper {
         Sequence seq;
         time_t max_t = 0;
 
-        // SKF patch 2026-07-17: pad 0 ("unknown padding") used to emit %00d
-        // -> '{:00d}', which fmt::format REJECTS (zero width) — media counted
+        // Pad 0 ("unknown padding") used to emit %00d
+        // -> '{:00d}', which fmt::format REJECTS (zero width); media counted
         // frames but every uri_from_frame failed. %01d formats any frame
         // unpadded and round-trips.
         seq.name_ = head_ +

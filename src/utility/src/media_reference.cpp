@@ -293,7 +293,7 @@ std::optional<caf::uri> MediaReference::uri_from_frame(const int sequence_frame)
         return uri_;
 
     try {
-        // SKF patch 2026-07-17: heal legacy '{:00d}'/'{:0d}' patterns (saved
+        // Heal legacy '{:00d}'/'{:0d}' patterns (saved
         // by the old scanner). fmt rejects zero width, so every frame of
         // such media failed to resolve. Treat as unpadded.
         static const std::regex broken_zero_pad(R"(\{:0?0d\})", std::regex::optimize);

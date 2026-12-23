@@ -104,7 +104,7 @@ class Connection(object):
            debug (bool): Output debug information.
         """
         self.link = Link()
-        # SKF 0016: serialises all mailbox traffic across threads
+        # Serialises all mailbox traffic across threads
         self.link_lock = _FairLock()
         self._dispatcher = Lock()
         self._dispatching = local()

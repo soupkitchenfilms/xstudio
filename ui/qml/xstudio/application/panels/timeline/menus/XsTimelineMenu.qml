@@ -298,7 +298,7 @@ XsPopupMenu {
     }
 
 
-    // SKF 0019: the "Adjust"/"State" edit menu shipped commented out; every
+    // The "Adjust"/"State" edit menu shipped commented out; every
     // backing function below exists in XsTimeline.qml (three items whose
     // functions no longer exist were left out).
     XsMenuModelItem {

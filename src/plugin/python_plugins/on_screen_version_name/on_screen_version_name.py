@@ -122,7 +122,7 @@ class OnScreenVersionName(HUDPlugin):
             )
         self.index_into_data.expose_in_ui_attrs_group("on_screen_version_name")
 
-        # SKF 0020: what to show. "Version (folder name)" = a sequence's parent
+        # What to show. "Version (folder name)" = a sequence's parent
         # directory, e.g. 010_ABC_0010_cmp_v003 (the pipeline's version
         # identity) instead of the full path in the media-list column; single
         # files (movies/stills) show their file stem. Old behaviour selectable.
@@ -187,7 +187,7 @@ class OnScreenVersionName(HUDPlugin):
         return prefix + self._skf_label(media_item)
 
     def _skf_label(self, media_item):
-        # SKF 0020: show the version folder (or file stem) instead of the
+        # Show the version folder (or file stem) instead of the
         # full path; "Media List Column" keeps the stock behaviour.
         mode = self.display_mode.value()
         if mode != "Media List Column":

@@ -830,7 +830,7 @@ xstudio::utility::scan_posix_path(const std::string &path, const int depth) {
                 spdlog::warn("{} {}", __PRETTY_FUNCTION__, e.what());
             }
         } else if (fs::is_regular_file(p, ec)) {
-            // SKF patch: expand to the containing image sequence (see above)
+            // Expand to the containing image sequence (see above)
             items = scan_selected_files({path});
         } else {
 

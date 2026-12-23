@@ -1,6 +1,6 @@
 #!/bin/bash
 
-# SKF patch 2026-07-17 (rev 2026-07-19): self-contained launch — source the
+# Self-contained launch: source the
 # install's OWN env file, found relative to this script so side-by-side
 # installs (/opt/xstudio, /opt/xstudio-1.3.0, ...) never cross-contaminate.
 # (Upstream hardcodes a DNEG dev's Qt path and finds nothing.) Lives in

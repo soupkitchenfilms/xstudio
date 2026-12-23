@@ -622,7 +622,7 @@ void OffscreenViewport::initGL() {
         // into the viewport
         render_control_ = new QQuickRenderControl();
         quick_win_      = new QQuickWindow(render_control_);
-        // SKF 0027: Qt >= 6.6 makes our context current on a fallback surface built
+        // Qt >= 6.6 makes our context current on a fallback surface built
         // from the window's format; it must match the context (depth/alpha) or
         // NVIDIA GLX refuses the makeCurrent and QRhi init fails.
         quick_win_->setFormat(format);
@@ -1084,7 +1084,7 @@ bool OffscreenViewport::loadQMLOverlays() {
     quick_win_->setGraphicsDevice(QQuickGraphicsDevice::fromOpenGLContext(gl_context_));
 
     if (!render_control_->initialize()) {
-        // SKF 0027: no QRhi -> rendering the overlays would segfault in sync().
+        // No QRhi -> rendering the overlays would segfault in sync().
         // Drop them and keep rendering the plain image.
         qWarning("OffscreenViewport: QQuickRenderControl init failed, rendering without "
                  "QML overlays");
