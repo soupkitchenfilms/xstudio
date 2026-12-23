@@ -6,6 +6,7 @@ vcpkg_from_github(
     HEAD_REF main
     PATCHES
         0001-disable-src-deps-subdir.patch
+        0002-python-bindings-share-the-cxx-libraries.patch
 )
 
 vcpkg_from_github(
@@ -21,16 +22,28 @@ file(COPY "${RAPIDJSON_SOURCE_PATH}/include"
 
 string(COMPARE EQUAL "${VCPKG_LIBRARY_LINKAGE}" "dynamic" OTIO_SHARED)
 
+# Python bindings are built here, against the same OTIO libraries that xStudio
+# links, so the embedded python never loads a second copy of OTIO (the PyPI
+# wheel carries its own, and on Linux the two copies' identical symbols mix).
+# Release only: the debug tree has no use for them.
+vcpkg_get_vcpkg_installed_python(PYTHON3)
+
 vcpkg_cmake_configure(
     SOURCE_PATH "${SOURCE_PATH}"
     OPTIONS
         -DOTIO_SHARED_LIBS=${OTIO_SHARED}
-        -DOTIO_PYTHON_INSTALL=OFF
+        "-DPython_EXECUTABLE=${PYTHON3}"
         -DOTIO_DEPENDENCIES_INSTALL=OFF
         -DOTIO_FIND_IMATH=ON
         -DOTIO_CXX_INSTALL=ON
         -DOTIO_AUTOMATIC_SUBMODULES=OFF
         -DOTIO_INSTALL_COMMANDLINE_TOOLS=OFF
+    OPTIONS_RELEASE
+        -DOTIO_PYTHON_INSTALL=ON
+        -DOTIO_INSTALL_PYTHON_MODULES=ON
+        "-DOTIO_PYTHON_INSTALL_DIR=${CURRENT_PACKAGES_DIR}/${PYTHON3_SITE}"
+    OPTIONS_DEBUG
+        -DOTIO_PYTHON_INSTALL=OFF
 )
 
 vcpkg_cmake_install()
@@ -77,5 +90,21 @@ if(VCPKG_TARGET_IS_WINDOWS AND VCPKG_LIBRARY_LINKAGE STREQUAL "dynamic")
         file(WRITE "${_file}" "${_content}")
     endforeach()
 endif()
+
+# The metadata OTIO's setup.py stamps into __init__.py for a wheel; a CMake
+# install leaves it out, and callers read opentimelineio.__version__.
+file(APPEND "${CURRENT_PACKAGES_DIR}/${PYTHON3_SITE}/opentimelineio/__init__.py" "
+__version__ = \"${VERSION}\"
+__author__ = \"Contributors to the OpenTimelineIO project\"
+__author_email__ = \"otio-discussion@lists.aswf.io\"
+__license__ = \"Apache 2.0 License\"
+")
+
+# Package metadata, so pip counts this build as opentimelineio and never pulls
+# the PyPI wheel in as a dependency (OpenTimelineIO-Plugins, adapters).
+set(_otio_dist "${CURRENT_PACKAGES_DIR}/${PYTHON3_SITE}/opentimelineio-${VERSION}.dist-info")
+file(WRITE "${_otio_dist}/METADATA" "Metadata-Version: 2.1\nName: OpenTimelineIO\nVersion: ${VERSION}\n")
+file(WRITE "${_otio_dist}/INSTALLER" "vcpkg\n")
+file(WRITE "${_otio_dist}/RECORD" "")
 
 vcpkg_install_copyright(FILE_LIST "${SOURCE_PATH}/LICENSE.txt")

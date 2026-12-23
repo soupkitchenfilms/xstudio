@@ -1,0 +1,90 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 2eaa24a..dd9dcb4 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -60,6 +60,8 @@ if(OTIO_PYTHON_INSTALL)
+     # See https://pybind11.readthedocs.io/en/stable/compiling.html#findpython-mode
+     # Also, the "manylinux" docker images don't have libpython, so requiring the libraries is an issue there.
+     find_package(Python REQUIRED COMPONENTS Interpreter Development.Module)
++    # xStudio/vcpkg: src/deps is not built, so take pybind11 from the package manager
++    find_package(pybind11 CONFIG REQUIRED)
+     message(STATUS "Python_INCLUDE_DIRS: ${Python_INCLUDE_DIRS}")
+     message(STATUS "Python_VERSION: ${Python_VERSION}")
+ 
+@@ -95,9 +97,11 @@ if(OTIO_PYTHON_INSTALL)
+             set(OTIO_RESOLVED_CXX_DYLIB_INSTALL_DIR "${OTIO_RESOLVED_PYTHON_INSTALL_DIR}/opentimelineio")
+             message(STATUS "OTIO Defaulting Python install to ${OTIO_RESOLVED_PYTHON_INSTALL_DIR}")
+         else()
+-            # OTIO_PYTHON_INSTALL_DIR was set, so install everything into the python package
++            # OTIO_PYTHON_INSTALL_DIR was set. xStudio/vcpkg: only the Python
++            # modules go into the python package; the C++ libraries stay in lib/
++            # so that the extension modules and the application share ONE copy.
+             set(OTIO_RESOLVED_PYTHON_INSTALL_DIR "${OTIO_PYTHON_INSTALL_DIR}")
+-            set(OTIO_RESOLVED_CXX_DYLIB_INSTALL_DIR "${OTIO_PYTHON_INSTALL_DIR}/opentimelineio")
++            set(OTIO_RESOLVED_CXX_DYLIB_INSTALL_DIR "${CMAKE_INSTALL_PREFIX}/lib")
+         endif()
+     endif()
+ 
+diff --git a/src/py-opentimelineio/opentime-bindings/CMakeLists.txt b/src/py-opentimelineio/opentime-bindings/CMakeLists.txt
+index a42f35f..fdf37d6 100644
+--- a/src/py-opentimelineio/opentime-bindings/CMakeLists.txt
++++ b/src/py-opentimelineio/opentime-bindings/CMakeLists.txt
+@@ -32,17 +32,20 @@ target_compile_options(_opentime PRIVATE
+     $<$<CXX_COMPILER_ID:MSVC>: /EHsc>
+ )
+ 
++# xStudio/vcpkg: the module sits in <prefix>/lib/pythonX.Y/site-packages/opentimelineio
++# and links the shared OTIO libraries in <prefix>/lib.
+ if(APPLE)
+-    set_target_properties(_opentime PROPERTIES 
++    set_target_properties(_opentime PROPERTIES
+         INSTALL_NAME_DIR "@loader_path"
++        INSTALL_RPATH "@loader_path;@loader_path/../../.."
+         MACOSX_RPATH ON)
+ elseif(UNIX)
+-    set_target_properties(_opentime PROPERTIES 
+-        INSTALL_RPATH "$ORIGIN"
++    set_target_properties(_opentime PROPERTIES
++        INSTALL_RPATH "$ORIGIN:$ORIGIN/../../.."
+         INSTALL_RPATH_USE_LINK_PATH OFF)
+ endif()
+ 
+ install(TARGETS _opentime
+-        ARCHIVE DESTINATION "${OTIO_RESOLVED_CXX_DYLIB_INSTALL_DIR}"
+-        LIBRARY DESTINATION "${OTIO_RESOLVED_CXX_DYLIB_INSTALL_DIR}"
+-        RUNTIME DESTINATION "${OTIO_RESOLVED_CXX_DYLIB_INSTALL_DIR}")
++        ARCHIVE DESTINATION "${OTIO_RESOLVED_PYTHON_INSTALL_DIR}/opentimelineio"
++        LIBRARY DESTINATION "${OTIO_RESOLVED_PYTHON_INSTALL_DIR}/opentimelineio"
++        RUNTIME DESTINATION "${OTIO_RESOLVED_PYTHON_INSTALL_DIR}/opentimelineio")
+diff --git a/src/py-opentimelineio/opentimelineio-bindings/CMakeLists.txt b/src/py-opentimelineio/opentimelineio-bindings/CMakeLists.txt
+index 1114f96..d68dedd 100644
+--- a/src/py-opentimelineio/opentimelineio-bindings/CMakeLists.txt
++++ b/src/py-opentimelineio/opentimelineio-bindings/CMakeLists.txt
+@@ -42,17 +42,20 @@ set_target_properties(_otio PROPERTIES
+     LIBRARY_OUTPUT_NAME "_otio"
+     DEBUG_POSTFIX "${OTIO_DEBUG_POSTFIX}")
+ 
++# xStudio/vcpkg: the module sits in <prefix>/lib/pythonX.Y/site-packages/opentimelineio
++# and links the shared OTIO libraries in <prefix>/lib.
+ if(APPLE)
+-    set_target_properties(_otio PROPERTIES 
++    set_target_properties(_otio PROPERTIES
+         INSTALL_NAME_DIR "@loader_path"
++        INSTALL_RPATH "@loader_path;@loader_path/../../.."
+         MACOSX_RPATH ON)
+ elseif(UNIX)
+-    set_target_properties(_otio PROPERTIES 
+-        INSTALL_RPATH "$ORIGIN"
++    set_target_properties(_otio PROPERTIES
++        INSTALL_RPATH "$ORIGIN:$ORIGIN/../../.."
+         INSTALL_RPATH_USE_LINK_PATH OFF)
+ endif()
+ 
+-install(TARGETS _otio 
+-        ARCHIVE DESTINATION "${OTIO_RESOLVED_CXX_DYLIB_INSTALL_DIR}"
+-        LIBRARY DESTINATION "${OTIO_RESOLVED_CXX_DYLIB_INSTALL_DIR}"
+-        RUNTIME DESTINATION "${OTIO_RESOLVED_CXX_DYLIB_INSTALL_DIR}")
++install(TARGETS _otio
++        ARCHIVE DESTINATION "${OTIO_RESOLVED_PYTHON_INSTALL_DIR}/opentimelineio"
++        LIBRARY DESTINATION "${OTIO_RESOLVED_PYTHON_INSTALL_DIR}/opentimelineio"
++        RUNTIME DESTINATION "${OTIO_RESOLVED_PYTHON_INSTALL_DIR}/opentimelineio")

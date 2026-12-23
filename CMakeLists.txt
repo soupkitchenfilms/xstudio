@@ -246,11 +246,25 @@ if (USE_VCPKG)
     message(FATAL_ERROR "Failed to ensurepip.")
   else()
     execute_process(
-      COMMAND "${Python_EXECUTABLE}" -m pip install setuptools sphinx breathe sphinx-rtd-theme OpenTimelineIO-Plugins importlib_metadata zipp numpy==2.3.5 pyyaml fileseq myst-parser
+      COMMAND "${Python_EXECUTABLE}" -m pip install setuptools sphinx breathe sphinx-rtd-theme importlib_metadata zipp numpy==2.3.5 pyyaml fileseq myst-parser
       RESULT_VARIABLE PIP_RESULT
     )
     if(PIP_RESULT)
       message(FATAL_ERROR "Failed to install python dependencies using pip.")
+    endif()
+    # The OTIO python bindings come from the vcpkg opentimelineio port, built
+    # against the same OTIO libraries xStudio links. The plugins and adapters
+    # go in without their dependencies, so pip never adds the PyPI
+    # opentimelineio wheel: a second OTIO in the process whose symbols, on
+    # Linux, mix with xStudio's and corrupt the heap.
+    execute_process(
+      COMMAND "${Python_EXECUTABLE}" -m pip install --no-deps OpenTimelineIO-Plugins==0.18.1
+        otio-aaf-adapter otio-ale-adapter otio-burnins-adapter otio-cmx3600-adapter otio-fcp-adapter
+        otio-maya-sequencer-adapter otio-svg-adapter otio-xges-adapter pyaaf2
+      RESULT_VARIABLE PIP_RESULT
+    )
+    if(PIP_RESULT)
+      message(FATAL_ERROR "Failed to install the OTIO plugins using pip.")
     endif()
   endif()
 
