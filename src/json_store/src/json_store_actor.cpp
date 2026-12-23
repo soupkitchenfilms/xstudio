@@ -151,9 +151,14 @@ JsonStoreActor::JsonStoreActor(
         },
 
         [=](merge_json_atom, const JsonStore &fields, const std::string &path) -> bool {
-            auto &target = json_store_[nlohmann::json::json_pointer(path)];
-            target.update(fields);
-            broadcast_change(target, path, false);
+            try {
+                auto &target = json_store_[nlohmann::json::json_pointer(path)];
+                target.update(fields);
+                broadcast_change(target, path, false);
+            } catch (const std::exception &e) {
+                spdlog::warn("{} {}", __PRETTY_FUNCTION__, e.what());
+                return false;
+            }
             return true;
         },
 
