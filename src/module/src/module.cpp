@@ -14,6 +14,7 @@
 #include "xstudio/playhead/playhead_global_events_actor.hpp"
 
 #include <iostream>
+#include <tuple>
 #include <stdlib.h>
 
 using namespace xstudio::utility;
@@ -895,7 +896,8 @@ caf::message_handler Module::message_handler() {
              }
              if (listener) {
                  if (auto actor = caf::actor_cast<caf::event_based_actor *>(self())) {
-                     actor->mail(atom, callback, uuid, context).delegate(listener);
+                     std::ignore =
+                         actor->mail(atom, callback, uuid, context).delegate(listener);
                      return caf::delegated<bool>{};
                  }
              }
