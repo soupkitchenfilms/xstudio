@@ -193,6 +193,7 @@ class MediaSourceActor : public caf::event_based_actor {
     void verify_local_copy(caf::typed_response_promise<utility::UuidUuidActor> rp,
                            const caf::actor &hook, const caf::actor &owner,
                            const utility::MediaReference &original, uint64_t revision,
+                           const std::pair<utility::Uuid, utility::Uuid> &streams,
                            const caf::uri &local, const utility::UuidActor &copy);
 
     void build_media_streams(

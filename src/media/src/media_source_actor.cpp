@@ -1290,9 +1290,11 @@ caf::message_handler MediaSourceActor::message_handler() {
                             state["base"] = source.serialise();
                             state["actors"] = nlohmann::json::object();
                             UuidActor destination(source.uuid(), spawn<MediaSourceActor>(state));
+                            const auto streams =
+                                std::make_pair(base_.current(MT_IMAGE), base_.current(MT_AUDIO));
                             duplicate(rp, destination, original.uri(), [=]() mutable {
                                 verify_local_copy(rp, copy_hook, owner, original, revision,
-                                                  local, destination);
+                                                  streams, local, destination);
                             });
                         },
                         [=](const error &err) mutable { rp.deliver(err); });
@@ -2080,7 +2082,7 @@ void MediaSourceActor::send_stream_metadata_to_stream_actors(const utility::Json
 void MediaSourceActor::verify_local_copy(
     caf::typed_response_promise<UuidUuidActor> rp, const caf::actor &hook,
     const caf::actor &owner, const MediaReference &original, uint64_t revision,
-    const caf::uri &local, const UuidActor &copy) {
+    const std::pair<Uuid, Uuid> &streams, const caf::uri &local, const UuidActor &copy) {
     auto discard = [=]() mutable {
         send_exit(copy.actor(), caf::exit_reason::user_shutdown);
         rp.deliver(UuidUuidActor{});
@@ -2093,18 +2095,37 @@ void MediaSourceActor::verify_local_copy(
         .request(hook, infinite)
         .then(
             [=](const caf::uri &verified) mutable {
-                if (verified != local || revision != reference_revision_)
+                if (verified != local || revision != reference_revision_ ||
+                    streams != std::make_pair(base_.current(MT_IMAGE), base_.current(MT_AUDIO)))
                     return discard();
-                // Defer reference edits until the parent has committed its selection.
-                const UuidUuidActor candidate(base_.uuid(), copy);
-                mail(media_hook::gather_media_sources_atom_v, candidate)
-                    .request(owner, infinite)
-                    .await([=](bool attached) mutable {
-                        if (attached)
-                            rp.deliver(candidate);
-                        else
-                            discard();
-                    }, fail);
+                // Copy the metadata again, so colour edits made during the check are
+                // kept. Await, so no edit lands between this copy and the attach.
+                mail(json_store::get_json_atom_v)
+                    .request(json_store_, infinite)
+                    .await(
+                        [=](JsonStore meta) mutable {
+                            meta["shared_source_uri"] = to_string(original.uri());
+                            mail(json_store::set_json_atom_v, meta)
+                                .request(copy.actor(), infinite)
+                                .await(
+                                    [=](bool stored) mutable {
+                                        if (!stored)
+                                            return discard();
+                                        // Defer reference edits until the parent has
+                                        // committed its selection.
+                                        const UuidUuidActor candidate(base_.uuid(), copy);
+                                        mail(media_hook::gather_media_sources_atom_v, candidate)
+                                            .request(owner, infinite)
+                                            .await([=](bool attached) mutable {
+                                                if (attached)
+                                                    rp.deliver(candidate);
+                                                else
+                                                    discard();
+                                            }, fail);
+                                    },
+                                    fail);
+                        },
+                        fail);
             },
             fail);
 }
