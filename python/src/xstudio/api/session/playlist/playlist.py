@@ -125,16 +125,13 @@ class Playlist(Container, NotificationHandler, JsonStoreHandler):
             rate(FrameRate): Source rate to use when the media has no timing.
 
         Returns:
-            media(Media): Media.
+            media(Media): Media, or a list of Media when a URI gives none or several.
         """
         if isinstance(path, URI) and frame_list is None:
             args = (path, False) if rate is None else (path, False, rate)
-            items = self.connection.request_receive(
+            result = self.connection.request_receive(
                 self.remote, add_media_atom(), *args, before_uuid
             )[0]
-            if len(items) != 1:
-                raise ValueError("Expected one media item for {}, received {}".format(path, len(items)))
-            result = items[0]
         else:
             uri = path
             if not isinstance(uri, URI):

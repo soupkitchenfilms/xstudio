@@ -19,6 +19,19 @@ def _resolved_url(target, directory):
     return Path(os.path.abspath(directory / unquote(target))).as_uri()
 
 
+def _add_media(playlist, url, *args, **kwargs):
+    # One missing or unreadable file must not stop the import.
+    try:
+        media = playlist.add_media(*args, **kwargs)
+    except Exception as error:
+        print("Skipping media {}: {}".format(url, error))
+        return None
+    if isinstance(media, list):
+        print("Skipping media {}: {} items found".format(url, len(media)))
+        return None
+    return media
+
+
 def _media_for(reference, playlist, timeline, lookup, directory):
     if isinstance(reference, ImageSequenceReference):
         if reference.rate <= 0 or reference.frame_step <= 0:
@@ -51,7 +64,12 @@ def _media_for(reference, playlist, timeline, lookup, directory):
             prefix, suffix = pattern.name.split(symbol, 1)
             match_number = re.compile(re.escape(prefix) + r"(-?[0-9]+)" + re.escape(suffix))
             numbers = []
-            for item in pattern.parent.iterdir():
+            try:
+                items = list(pattern.parent.iterdir())
+            except OSError as error:
+                print("Skipping media {}: {}".format(path, error))
+                items = []
+            for item in items:
                 match = match_number.fullmatch(item.name)
                 if match and item.is_file():
                     number = int(match[1])
@@ -65,7 +83,7 @@ def _media_for(reference, playlist, timeline, lookup, directory):
             frame_list = FrameList(",".join(map(str, sorted(numbers))))
         else:
             frame_list = FrameList(*frames)
-        media = playlist.add_media(URI(url), frame_list, rate=FrameRate(reference.rate))
+        media = _add_media(playlist, url, URI(url), frame_list, rate=FrameRate(reference.rate))
     else:
         target = getattr(reference, "target_url", None)
         if not target:
@@ -73,7 +91,10 @@ def _media_for(reference, playlist, timeline, lookup, directory):
         key = _resolved_url(target, directory)
         if key in lookup:
             return lookup[key]
-        media = playlist.add_media(URI(key))
+        media = _add_media(playlist, key, URI(key))
+    if media is None:
+        lookup[key] = None
+        return None
     timeline.add_media(media)
     lookup[key] = media
     return media
