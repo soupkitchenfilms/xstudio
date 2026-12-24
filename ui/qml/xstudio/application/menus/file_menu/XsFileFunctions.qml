@@ -105,15 +105,20 @@ Item {
         return { session: theSessionData.sessionActorAddr, ids: ids }
     }
 
-    function saveSelectionAs(path, folder, chaserFunc) {
+    // Set overwrite only when the user has already agreed to replace this file.
+    // It is ignored if the file name changes here: that is a different file.
+    function saveSelectionAs(path, folder, chaserFunc, overwrite) {
         if (path === false) return
         const selection = exportSelection()
-        if (selection) saveToPath(sessionSavePath(path), selection, chaserFunc, false)
+        const target = sessionSavePath(path)
+        if (selection)
+            saveToPath(target, selection, chaserFunc, overwrite === true && target === String(path))
     }
 
-    function saveSessionAs(path, folder, chaserFunc) {
-        if (path !== false)
-            saveToPath(sessionSavePath(path), null, chaserFunc, false)
+    function saveSessionAs(path, folder, chaserFunc, overwrite) {
+        if (path === false) return
+        const target = sessionSavePath(path)
+        saveToPath(target, null, chaserFunc, overwrite === true && target === String(path))
     }
 
     function confirmOverwrite(path, selection, chaserFunc) {

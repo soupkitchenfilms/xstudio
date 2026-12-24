@@ -33,19 +33,19 @@ XsMenuItemNew {
 	property var snapshotSavePath
 
 	function __saveSelected(buttonResult) {
-		if (buttonResult == "Cancel") {
+		if (buttonResult != "Overwrite") {
             dialogHelpers.messageDialogFunc("Snapshot Save Cancelled", "Snapshot save has been cancelled. Consider trying again!", "OK")
 			return
 		}
-		file_functions.saveSelectionAs(snapshotSavePath)      
+		file_functions.saveSelectionAs(snapshotSavePath, undefined, undefined, true)      
 	}
 
 	function __save(buttonResult) {
-		if (buttonResult == "Cancel") {
+		if (buttonResult != "Overwrite") {
             dialogHelpers.messageDialogFunc("Snapshot Save Cancelled", "Snapshot save has been cancelled. Consider trying again!", "OK")
 			return
 		}
-		file_functions.saveSessionAs(snapshotSavePath)      
+		file_functions.saveSessionAs(snapshotSavePath, undefined, undefined, true)      
 	}
 
     function saveSnapshotAs(savePath, selectionOnly, chaser) {
@@ -80,7 +80,7 @@ XsMenuItemNew {
                 if (selectionOnly) {
                     file_functions.saveSelectionAs(savePath, undefined, chaser)                    
                 } else {
-                    file_functions.saveSessionAs(savePath, undefined, chaser)                    
+                    file_functions.saveSessionAs(savePath, undefined, chaser, true)                    
                 }
 			}
         }
