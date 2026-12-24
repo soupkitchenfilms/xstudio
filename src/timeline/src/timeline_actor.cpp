@@ -106,8 +106,22 @@ std::optional<int64_t> sequence_index(const MediaReference &ref, int frame) {
     return {};
 }
 
+bool is_utf8(const std::string &text) {
+    try {
+        return !nlohmann::json(text).dump().empty();
+    } catch (const nlohmann::json::type_error &) {
+        return false;
+    }
+}
+
+// OTIO files hold UTF-8 only, so any other path is percent-encoded.
+std::string url_path_of(const caf::uri &uri) {
+    const auto path = uri_to_posix_path(uri, false);
+    return is_utf8(path) ? path : uri_encode(path);
+}
+
 std::string target_url_of(const caf::uri &uri) {
-    return uri.scheme() == "file" ? "file://" + uri_to_posix_path(uri, false) : to_string(uri);
+    return uri.scheme() == "file" ? "file://" + url_path_of(uri) : to_string(uri);
 }
 
 // A clip whose media is offline is exported with a missing reference.
@@ -3991,7 +4005,7 @@ void TimelineActor::export_otio_as_string(caf::typed_response_promise<std::strin
                                 } else {
                                     if (properties.is_object())
                                         start += properties.value("otio_sequence_origin_offset", 0.0);
-                                    const auto pattern = uri_to_posix_path(uri, false);
+                                    const auto pattern = url_path_of(uri);
                                     const auto slash = pattern.find_last_of('/');
                                     const auto filename = pattern.substr(slash + 1);
                                     static const std::regex field(R"(\{:(\d*)d\})");
@@ -4046,11 +4060,10 @@ void TimelineActor::export_otio_as_string(caf::typed_response_promise<std::strin
                                 citem.name(), source_path, error.what());
                             // Keep the target so that a receiver can relink.
                             if (!target_url.empty()) {
-                                const nlohmann::json target = {
-                                    {"xstudio", {{"target_url", target_url}}}};
-                                deserialize_json_from_string(target.dump(), &jany, &err);
+                                otio::AnyDictionary target;
+                                target["target_url"] = target_url;
                                 auto missing = new otio::MissingReference();
-                                missing->metadata() = std::any_cast<otio::AnyDictionary>(jany);
+                                missing->metadata()["xstudio"] = target;
                                 clip->set_media_reference(missing);
                             }
                         } catch (const std::exception &error) {
@@ -4108,7 +4121,13 @@ void TimelineActor::export_otio_as_string(caf::typed_response_promise<std::strin
         if (!reference_error.empty())
             throw std::runtime_error(reference_error);
 
-        const auto result = otimeline->to_json_string(&err, nullptr, 0);
+        auto result = otimeline->to_json_string(&err, nullptr, 0);
+        // Names can hold file name bytes that are not UTF-8.
+        if (!is_utf8(result))
+            result = nlohmann::json::parse(
+                nlohmann::json(result).dump(
+                    -1, ' ', false, nlohmann::json::error_handler_t::replace))
+                .get<std::string>();
 
         if (not otio::is_error(err))
             rp.deliver(result);
