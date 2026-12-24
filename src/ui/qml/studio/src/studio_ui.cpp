@@ -34,6 +34,12 @@ StudioUI::StudioUI(caf::actor_system &system, QObject *parent) : QMLActor(parent
 }
 
 StudioUI::~StudioUI() {
+    // Windows and focus can still change while this object goes away.
+    disconnect(qGuiApp, nullptr, this, nullptr);
+    for (const auto &connection : focus_connections_)
+        disconnect(connection);
+    focus_connections_.clear();
+
     caf::scoped_actor sys(system());
     for (const auto &output_plugin : video_output_plugins_) {
         sys->send_exit(output_plugin.second, caf::exit_reason::user_shutdown);
@@ -112,8 +118,13 @@ void StudioUI::publishHotkeyFocus() {
     if (window) {
         focus_connections_.push_back(connect(
             window, &QWindow::visibleChanged, this, &StudioUI::publishHotkeyFocus));
-        focus_connections_.push_back(
-            connect(window, &QObject::destroyed, this, &StudioUI::publishHotkeyFocus));
+        // Queued, so that nothing half-destroyed is looked at.
+        focus_connections_.push_back(connect(
+            window,
+            &QObject::destroyed,
+            this,
+            &StudioUI::publishHotkeyFocus,
+            Qt::QueuedConnection));
         for (auto *item = start; item; item = item->parentItem()) {
             if (item->flags().testFlag(QQuickItem::ItemAcceptsInputMethod) ||
                 item->inherits("QQuickTextInput") || item->inherits("QQuickTextEdit"))
@@ -141,6 +152,12 @@ void StudioUI::publishHotkeyFocus() {
             } else if (target == item) {
                 continue;
             }
+            focus_connections_.push_back(connect(
+                target,
+                &QObject::destroyed,
+                this,
+                &StudioUI::publishHotkeyFocus,
+                Qt::QueuedConnection));
             focus_connections_.push_back(connect(
                 target, &QQuickItem::visibleChanged, this, &StudioUI::publishHotkeyFocus));
             focus_connections_.push_back(connect(
