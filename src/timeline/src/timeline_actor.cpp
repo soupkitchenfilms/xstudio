@@ -3952,10 +3952,10 @@ void TimelineActor::export_otio_as_string(caf::typed_response_promise<std::strin
                                         throw OfflineClip("Shared source missing for " + local_path);
                                 }
 
-                                if (local.rate() != mr.rate())
-                                    throw std::runtime_error("Source playback rates differ for " + local_path);
                                 if (mr.rate().count() <= 0 || mr.frame_count() <= 0)
                                     throw OfflineClip("Missing source timing for " + local_path);
+                                if (local.rate() != mr.rate())
+                                    throw std::runtime_error("Source playback rates differ for " + local_path);
                                 const auto fps = mr.rate().to_fps();
                                 const auto origin = citem.available_frame_start();
                                 if (!origin)
