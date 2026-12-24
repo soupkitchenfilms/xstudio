@@ -270,9 +270,16 @@ KeypressMonitor::KeypressMonitor(caf::actor_config &cfg) : caf::event_based_acto
             }
 
             for (auto &p : hk.watchers()) {
+                const auto watcher = caf::actor_cast<caf::actor>(p);
+                if (!watcher) {
+                    // It went away while this message was queued.
+                    caf::actor_addr gone = caf::actor_cast<caf::actor_addr>(p);
+                    active_hotkeys_[hk.uuid()].watcher_died(gone);
+                    continue;
+                }
                 monitor(
-                    caf::actor_cast<caf::actor>(p),
-                    [this, addr = caf::actor_cast<caf::actor>(p).address()](const error &) {
+                    watcher,
+                    [this, addr = watcher.address()](const error &) {
                         auto p = std::find(
                             actor_grabbing_all_mouse_input_.begin(),
                             actor_grabbing_all_mouse_input_.end(),
