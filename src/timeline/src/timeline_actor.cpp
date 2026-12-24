@@ -3920,7 +3920,7 @@ void TimelineActor::export_otio_as_string(caf::typed_response_promise<std::strin
                                 } catch (const std::exception &error) {
                                     throw OfflineClip(error.what());
                                 }
-                                const auto local = request_receive<MediaReference>(
+                                auto local = request_receive<MediaReference>(
                                     *sys, source.actor(), media::media_reference_atom_v);
                                 auto mr = local;
                                 auto uri = mr.uri();
@@ -3983,6 +3983,9 @@ void TimelineActor::export_otio_as_string(caf::typed_response_promise<std::strin
 
                                 if (mr.rate().count() <= 0 || mr.frame_count() <= 0)
                                     throw OfflineClip("Missing source timing for " + local_path);
+                                // A copy that was never read has no timing of its own.
+                                if (local.rate().count() <= 0 || local.frame_count() <= 0)
+                                    local = mr;
                                 if (local.rate() != mr.rate())
                                     throw std::runtime_error("Source playback rates differ for " + local_path);
                                 const auto fps = mr.rate().to_fps();
