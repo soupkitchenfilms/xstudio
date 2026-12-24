@@ -10,6 +10,7 @@
 #include <opentimelineio/clip.h>
 #include <opentimelineio/effect.h>
 #include <opentimelineio/marker.h>
+#include <opentimelineio/missingReference.h>
 #include <opentimelineio/track.h>
 #include <opentimelineio/externalReference.h>
 #include <opentimelineio/imageSequenceReference.h>
@@ -103,6 +104,10 @@ std::optional<int64_t> sequence_index(const MediaReference &ref, int frame) {
         position += 1 + span / group.step();
     }
     return {};
+}
+
+std::string target_url_of(const caf::uri &uri) {
+    return uri.scheme() == "file" ? "file://" + uri_to_posix_path(uri, false) : to_string(uri);
 }
 
 // A clip whose media is offline is exported with a missing reference.
@@ -3878,6 +3883,7 @@ void TimelineActor::export_otio_as_string(caf::typed_response_promise<std::strin
                         clip->set_enabled(citem.enabled());
 
                         std::string source_path;
+                        std::string target_url;
                         try {
                             if (citem.actor()) {
                                 caf::scoped_actor sys(system());
@@ -3906,12 +3912,15 @@ void TimelineActor::export_otio_as_string(caf::typed_response_promise<std::strin
                                 auto uri = mr.uri();
                                 const auto local_path = uri_to_posix_path(uri, false);
                                 source_path = local_path;
+                                target_url = target_url_of(uri);
                                 auto name = request_receive<std::string>(
                                     *sys, source.actor(), name_atom_v);
                                 auto properties = request_receive<JsonStore>(
                                     *sys, source.actor(), json_store::get_json_atom_v);
                                 const auto shared_uri = properties.is_object()
                                     ? properties.value("shared_source_uri", std::string{}) : std::string{};
+                                if (const auto original = caf::make_uri(shared_uri))
+                                    target_url = target_url_of(*original);
                                 const bool legacy_copy = uri.scheme() == "file" &&
                                     local_path.find("/_Volumes/") != std::string::npos;
                                 if (!shared_uri.empty() || legacy_copy) {
@@ -3942,6 +3951,7 @@ void TimelineActor::export_otio_as_string(caf::typed_response_promise<std::strin
                                             mr = ref;
                                             uri = mr.uri();
                                             source_path = shared;
+                                            target_url = target_url_of(uri);
                                             found = true;
                                             break;
                                         } catch (const std::exception &error) {
@@ -3972,10 +3982,7 @@ void TimelineActor::export_otio_as_string(caf::typed_response_promise<std::strin
                                     trim -= local.start_frame_offset();
                                     start += mr.start_frame_offset();
                                     duration -= mr.start_frame_offset();
-                                    auto p = uri.scheme() == "file"
-                                                 ? "file://" + uri_to_posix_path(uri, false)
-                                                 : to_string(uri);
-                                    auto extref = new otio::ExternalReference(p);
+                                    auto extref = new otio::ExternalReference(target_url_of(uri));
 
                                     extref->set_available_range(otio::TimeRange(
                                         otio::RationalTime(start, fps), otio::RationalTime(duration, fps)));
@@ -4037,6 +4044,15 @@ void TimelineActor::export_otio_as_string(caf::typed_response_promise<std::strin
                             spdlog::warn(
                                 "OTIO export: clip '{}' ({}) written without media: {}",
                                 citem.name(), source_path, error.what());
+                            // Keep the target so that a receiver can relink.
+                            if (!target_url.empty()) {
+                                const nlohmann::json target = {
+                                    {"xstudio", {{"target_url", target_url}}}};
+                                deserialize_json_from_string(target.dump(), &jany, &err);
+                                auto missing = new otio::MissingReference();
+                                missing->metadata() = std::any_cast<otio::AnyDictionary>(jany);
+                                clip->set_media_reference(missing);
+                            }
                         } catch (const std::exception &error) {
                             reference_error += fmt::format(
                                 "Clip '{}' ({}): {}. ", citem.name(), source_path, error.what());
