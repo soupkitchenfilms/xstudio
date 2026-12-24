@@ -8,7 +8,7 @@ from xstudio.core import LinkDeadline
 from xstudio.core import version_atom, authenticate_atom
 from xstudio.core import get_application_mode_atom, broadcast_down_atom
 from xstudio.core import join_broadcast_atom, exit_atom, api_exit_atom, leave_broadcast_atom, get_event_group_atom
-from xstudio.core import error, Link, JsonStore
+from xstudio.core import error, Link, JsonStore, LogLevel
 from xstudio.core import XSTUDIO_LOCAL_PLUGIN_PATH
 from xstudio.api import API
 from xstudio.core import RemoteSessionManager, remote_session_path
@@ -669,9 +669,14 @@ class Connection(object):
             # search path mechanisms
             return
 
-        for p in Path(path).iterdir():
-            if p.is_dir():
-                self.load_plugin_from_path(path, p.name)
+        try:
+            folders = [p.name for p in Path(path).iterdir() if p.is_dir()]
+        except OSError as e:
+            print ("Failed to read plugin folder {0}: {1}".format(path, e))
+            return
+
+        for name in folders:
+            self.load_plugin_from_path(path, name)
 
     def load_plugin_from_path(self, path, plugin_name):
         """Load a plugin from given folder
@@ -691,6 +696,10 @@ class Connection(object):
                 sys.modules[plugin_name] = module
                 spec.loader.exec_module(module)
                 plugin_instance = module.create_plugin_instance(self)
+                # Every lookup reads the uuid, so one plugin without it
+                # would break them all.
+                if not getattr(plugin_instance, "uuid", None):
+                    raise AttributeError("plugin instance has no uuid")
                 self.plugins[str(path) + plugin_name] = plugin_instance
                 from xstudio.plugin.hud_plugin import HUDPlugin
                 if isinstance(plugin_instance, HUDPlugin):
@@ -699,9 +708,14 @@ class Connection(object):
             else:
                 print ("Error loading plugin \"{0}\" from \"{1}\" - not python importable.".format(
                     plugin_name, path))
-        except Exception as e:
-            print ("Failed to load plugin {0} from location {1} with error {2}".format(plugin_name, path, e))
+        except (Exception, SystemExit) as e:
+            message = "Failed to load plugin {0} from location {1} with error {2}".format(plugin_name, path, e)
+            print (message)
             print (traceback.format_exc())
+            try:
+                self.api.log(LogLevel.SPDLOG_LEVEL_ERROR, message)
+            except Exception as log_error:
+                print (log_error)
 
     def get_plugin_instance(self, plugin_uuid):
         """Used internally to enable callbacks between QML UI code and

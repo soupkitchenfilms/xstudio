@@ -142,7 +142,10 @@ void send_output(
     }
 }
 
-void py_print(const std::string &e) {
+void py_print(const std::string &e) try {
+    // Callers restore the Python error first. It must not stay set: the calls
+    // below would then throw inside the caller's catch block and end the app.
+    PyErr_Clear();
     // Note . on Windows, using py::arg or _a literal is causing seg-fault
     // but using a dict to set kwargs on py::print works fine.
     auto py_stderr = py::module::import("sys").attr("stderr").cast<py::object>();
@@ -153,6 +156,8 @@ void py_print(const std::string &e) {
 #else
     py::print(e, "file"_a = py_stderr);
 #endif
+} catch (const std::exception &err) {
+    spdlog::warn("{} {}", __PRETTY_FUNCTION__, err.what());
 }
 
 class PyObjectRef {
