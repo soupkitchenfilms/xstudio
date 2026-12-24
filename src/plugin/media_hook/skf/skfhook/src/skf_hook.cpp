@@ -74,6 +74,7 @@ struct Config {
     std::string default_exr_input;  // EXRs that match no show
     std::vector<ShowRule> shows;
     std::vector<std::string> movie_exts, still_exts, stores;
+    std::vector<std::string> shared_roots; // only media under these gets a local copy
     double mtime_tolerance = 2.0;
 };
 
@@ -167,6 +168,15 @@ ConfigPtr config() {
         fresh.movie_exts = j.value("movie_exts", std::vector<std::string>{});
         fresh.still_exts = j.value("still_exts", std::vector<std::string>{});
         fresh.stores = j.value("localise_stores", std::vector<std::string>{});
+        for (auto root : j.value("shared_roots", std::vector<std::string>{"/Volumes/"})) {
+            if (root.size() < 2 || root.front() != '/') {
+                spdlog::warn("SKF media hook: invalid shared root '{}'", root);
+                continue;
+            }
+            if (root.back() != '/')
+                root += '/';
+            fresh.shared_roots.push_back(std::move(root));
+        }
         if (fresh.base_ocio.empty() && fresh.studio_ocio.empty() && fresh.stores.empty() &&
             shows.empty())
             throw std::runtime_error("empty registry");
@@ -362,9 +372,17 @@ caf::uri local_copy(const MediaReference &mr, bool verify) {
         auto relative = fs::path(path).lexically_relative(root);
         return !relative.empty() && *relative.begin() != "..";
     };
-    if (mr.uri().scheme() != "file" || path.rfind("/Volumes/", 0) != 0 || inside_store(store) ||
+    if (mr.uri().scheme() != "file" || inside_store(store) ||
         std::any_of(snap->stores.begin(), snap->stores.end(), inside_store))
         return {};
+    if (std::none_of(snap->shared_roots.begin(), snap->shared_roots.end(),
+                     [&](const std::string &root) { return path.rfind(root, 0) == 0; })) {
+        static std::once_flag logged;
+        std::call_once(logged, [&] {
+            spdlog::info("SKF media hook: no local copy for {}: outside the shared roots", path);
+        });
+        return {};
+    }
     auto mapped = [&](const std::string &nas) {
         return (fs::path(store) / ("_" + nas.substr(1))).string();
     };
