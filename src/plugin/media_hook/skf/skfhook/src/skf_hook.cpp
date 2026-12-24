@@ -168,7 +168,16 @@ ConfigPtr config() {
         fresh.movie_exts = j.value("movie_exts", std::vector<std::string>{});
         fresh.still_exts = j.value("still_exts", std::vector<std::string>{});
         fresh.stores = j.value("localise_stores", std::vector<std::string>{});
-        for (auto root : j.value("shared_roots", std::vector<std::string>{"/Volumes/"})) {
+        std::vector<std::string> roots{"/Volumes/"};
+        if (j.contains("shared_roots")) {
+            try {
+                roots = j.at("shared_roots").get<std::vector<std::string>>();
+            } catch (const std::exception &e) {
+                spdlog::warn("SKF media hook: invalid shared_roots, using the default: {}", e.what());
+            }
+        }
+        for (auto root : roots) {
+            root = fs::path(root).lexically_normal().string();
             if (root.size() < 2 || root.front() != '/') {
                 spdlog::warn("SKF media hook: invalid shared root '{}'", root);
                 continue;
