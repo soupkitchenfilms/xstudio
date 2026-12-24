@@ -54,26 +54,67 @@ StudioUI::~StudioUI() {
     delete snapshot_offscreen_viewport_;
 }
 
+namespace {
+QQuickItem *visible_viewport(QQuickItem *item) {
+    if (!item || !item->isVisible() || !item->isEnabled())
+        return nullptr;
+    if (qobject_cast<QMLViewport *>(item))
+        return item;
+    for (auto *child : item->childItems()) {
+        if (auto *viewport = visible_viewport(child))
+            return viewport;
+    }
+    return nullptr;
+}
+} // namespace
+
 void StudioUI::publishHotkeyFocus() {
+    auto *focused = QGuiApplication::applicationState() == Qt::ApplicationActive
+                        ? QGuiApplication::focusWindow()
+                        : nullptr;
+    auto *hidden = focused && !focused->isVisible() ? focused : nullptr;
+    if (hidden)
+        focused = nullptr;
+
     // While another app is active (a Stream Deck press, say), keep the last
     // snapshot so named hotkeys still reach their owners. Focus can leave the
     // window before the application state changes, so a null focus window
-    // keeps the snapshot too.
-    if (QGuiApplication::applicationState() != Qt::ApplicationActive ||
-        !QGuiApplication::focusWindow())
+    // keeps the snapshot too. A window that has closed or hidden does not.
+    if (!focused && focused_window_ && focused_window_->isVisible())
         return;
+    focused_window_ = focused;
 
     for (const auto &connection : focus_connections_)
         disconnect(connection);
     focus_connections_.clear();
 
-    auto *window = qobject_cast<QQuickWindow *>(QGuiApplication::focusWindow());
+    // Showing it again need not change the focus window.
+    if (hidden)
+        focus_connections_.push_back(connect(
+            hidden, &QWindow::visibleChanged, this, &StudioUI::publishHotkeyFocus));
+
+    auto *window = qobject_cast<QQuickWindow *>(focused);
+    auto *start  = window ? window->activeFocusItem() : nullptr;
+    if (!focused) {
+        // No window to go by: use a viewport of the main window, if it shows one.
+        for (auto *candidate : QGuiApplication::topLevelWindows()) {
+            auto *main = qobject_cast<QQuickWindow *>(candidate);
+            if (!main || main->objectName() != "xstudio_main_window" || !main->isVisible())
+                continue;
+            start = visible_viewport(main->contentItem());
+            if (start) {
+                window = main;
+                break;
+            }
+        }
+    }
     QString context;
-    if (window)
+    if (window) {
         focus_connections_.push_back(connect(
             window, &QWindow::visibleChanged, this, &StudioUI::publishHotkeyFocus));
-    if (window && window->isVisible()) {
-        for (auto *item = window->activeFocusItem(); item; item = item->parentItem()) {
+        focus_connections_.push_back(
+            connect(window, &QObject::destroyed, this, &StudioUI::publishHotkeyFocus));
+        for (auto *item = start; item; item = item->parentItem()) {
             if (item->flags().testFlag(QQuickItem::ItemAcceptsInputMethod) ||
                 item->inherits("QQuickTextInput") || item->inherits("QQuickTextEdit"))
                 break;
@@ -109,11 +150,15 @@ void StudioUI::publishHotkeyFocus() {
             break;
         }
     }
-    anon_mail(
-        ui::keypress_monitor::hotkey_atom_v,
+    hotkey_focus_ = {
         StdFromQString(context),
         hotkey_window_id(window),
-        window ? StdFromQString(window->objectName()) : std::string())
+        window ? StdFromQString(window->objectName()) : std::string()};
+    anon_mail(
+        ui::keypress_monitor::hotkey_atom_v,
+        hotkey_focus_[0],
+        hotkey_focus_[1],
+        hotkey_focus_[2])
         .send(system().registry().get<caf::actor>(keyboard_events));
 }
 
@@ -218,6 +263,12 @@ void StudioUI::init(actor_system &system_) {
             },
 
             [=](broadcast::broadcast_down_atom, const caf::actor_addr &) {},
+
+            [=](ui::keypress_monitor::hotkey_atom)
+                -> caf::result<std::string, std::string, std::string> {
+                publishHotkeyFocus();
+                return {hotkey_focus_[0], hotkey_focus_[1], hotkey_focus_[2]};
+            },
 
             [=](ui::offscreen_viewport_atom,
                 const std::string name,

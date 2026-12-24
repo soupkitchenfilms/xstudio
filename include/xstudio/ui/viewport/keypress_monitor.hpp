@@ -41,6 +41,8 @@ class KeypressMonitor : public caf::event_based_actor {
         std::vector<NamedOwner> owners,
         size_t focus_generation,
         caf::typed_response_promise<bool> reply);
+    void set_focus(
+        const std::string &context, const std::string &window, const std::string &name);
     size_t focus_generation_ = 0;
     std::string focus_context_, focus_window_, window_name_;
 

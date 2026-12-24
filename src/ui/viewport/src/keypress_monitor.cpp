@@ -332,13 +332,7 @@ KeypressMonitor::KeypressMonitor(caf::actor_config &cfg) : caf::event_based_acto
         [=](hotkey_atom,
             const std::string &context,
             const std::string &window,
-            const std::string &name) {
-            if (focus_context_ != context || focus_window_ != window || window_name_ != name)
-                ++focus_generation_;
-            focus_context_ = context;
-            focus_window_ = window;
-            window_name_ = name;
-        },
+            const std::string &name) { set_focus(context, window, name); },
 
         [=](hotkey_atom, const std::string &hotkey_name, const bool fire) -> result<bool> {
             bool found = false;
@@ -366,8 +360,33 @@ KeypressMonitor::KeypressMonitor(caf::actor_config &cfg) : caf::event_based_acto
             if (!found)
                 return make_error(
                     xstudio_error::error, "Invalid hotkey name '" + hotkey_name + "'");
-            if (!fire || focus_context_.empty() || focus_window_.empty() ||
-                focus_context_ == "configuration" || actor_grabbing_all_keyboard_input_)
+            if (fire && (focus_context_.empty() || focus_window_.empty())) {
+                // No focus is known, for example when xStudio has never been the
+                // active app. The UI can name a visible window to use instead.
+                auto studio = system().registry().get<caf::actor>(studio_ui_registry);
+                if (!studio)
+                    return false;
+                auto reply = make_response_promise<bool>();
+                mail(hotkey_atom_v)
+                    .request(studio, std::chrono::seconds(2))
+                    .then(
+                        [=](const std::string &context,
+                            const std::string &window,
+                            const std::string &name) mutable {
+                            set_focus(context, window, name);
+                            if (context.empty() || window.empty())
+                                reply.deliver(false);
+                            else
+                                reply.delegate(
+                                    caf::actor_cast<caf::actor>(this),
+                                    hotkey_atom_v,
+                                    hotkey_name,
+                                    true);
+                        },
+                        [=](const caf::error &) mutable { reply.deliver(false); });
+                return reply;
+            }
+            if (!fire || focus_context_ == "configuration" || actor_grabbing_all_keyboard_input_)
                 return false;
 
             // Try the most specific owner first. Equal priorities retain UUID and
@@ -410,6 +429,15 @@ KeypressMonitor::KeypressMonitor(caf::actor_config &cfg) : caf::event_based_acto
         [=](const error &err) mutable {
             utility::log_caf_error(err);
         });
+}
+
+void KeypressMonitor::set_focus(
+    const std::string &context, const std::string &window, const std::string &name) {
+    if (focus_context_ != context || focus_window_ != window || window_name_ != name)
+        ++focus_generation_;
+    focus_context_ = context;
+    focus_window_  = window;
+    window_name_   = name;
 }
 
 void KeypressMonitor::try_named_owner(

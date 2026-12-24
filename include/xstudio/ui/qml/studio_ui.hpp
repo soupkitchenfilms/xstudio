@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <array>
+#include <string>
+
 #include <caf/all.hpp>
 #include <caf/io/all.hpp>
 
@@ -8,6 +11,8 @@ CAF_PUSH_WARNINGS
 #include <QUrl>
 #include <QFuture>
 #include <QtConcurrent>
+#include <QPointer>
+#include <QWindow>
 CAF_POP_WARNINGS
 
 // include CMake auto-generated export hpp
@@ -101,5 +106,7 @@ class STUDIO_QML_EXPORT StudioUI : public QMLActor {
     std::map<utility::Uuid, caf::actor> video_output_plugins_;
     QString session_actor_addr_;
     std::vector<QMetaObject::Connection> focus_connections_;
+    QPointer<QWindow> focused_window_;
+    std::array<std::string, 3> hotkey_focus_; // context, window id, window name
 };
 } // namespace xstudio::ui::qml
