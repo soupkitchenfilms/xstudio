@@ -70,8 +70,7 @@ if (-not (Test-Path -LiteralPath $VcpkgExe)) {
 }
 
 # Deps live in $RepoRoot\vcpkg_installed (toolchain default is build\vcpkg_installed).
-# Pass sccache as cmake cache vars only — leaving them in the environment breaks
-# pip's isolated cmake (OpenTimelineIO wheel) during configure.
+# Pass sccache as cmake cache vars only, not through the environment.
 $cmakeArgs = @(
     '-S', $RepoRoot,
     '-B', $BuildDir,

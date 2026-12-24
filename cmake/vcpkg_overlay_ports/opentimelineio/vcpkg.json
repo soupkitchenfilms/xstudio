@@ -9,6 +9,10 @@
     "pybind11",
     "python3",
     {
+      "name": "python3",
+      "host": true
+    },
+    {
       "name": "vcpkg-cmake",
       "host": true
     },

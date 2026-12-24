@@ -266,6 +266,14 @@ if (USE_VCPKG)
     if(PIP_RESULT)
       message(FATAL_ERROR "Failed to install the OTIO plugins using pip.")
     endif()
+    # --no-deps also skips pip's resolver: check that every requirement is met.
+    execute_process(
+      COMMAND "${Python_EXECUTABLE}" -m pip check
+      RESULT_VARIABLE PIP_RESULT
+    )
+    if(PIP_RESULT)
+      message(FATAL_ERROR "pip check failed after installing the OTIO plugins.")
+    endif()
   endif()
 
 else()
