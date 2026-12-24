@@ -3,10 +3,14 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <sstream>
 #include <system_error>
 
-#ifndef _WIN32
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -47,34 +51,121 @@ namespace fs = std::filesystem;
 
 namespace {
 
-// Write over an existing file in place, without truncating it first. If that
-// fails, put the old content back as far as possible.
-void overwrite_in_place(const fs::path &path, const std::string &content) {
-    std::string old(fs::file_size(path), '\0');
-    std::ifstream in(path, std::ios::binary);
-    if (!in.read(old.data(), static_cast<std::streamsize>(old.size())))
-        throw fs::filesystem_error(
-            "Could not read session", path, std::make_error_code(std::errc::io_error));
-    in.close();
+using FilePtr = std::unique_ptr<std::FILE, int (*)(std::FILE *)>;
 
-    const auto write = [&](const std::string &text) {
-        std::fstream file;
-        file.exceptions(std::ios::failbit | std::ios::badbit);
-        file.open(path, std::ios::in | std::ios::out | std::ios::binary);
-        file.write(text.data(), static_cast<std::streamsize>(text.size()));
-        file.close();
+[[noreturn]] void throw_errno(const char *what, const fs::path &path) {
+    throw fs::filesystem_error(
+        what, path, std::error_code(errno ? errno : EIO, std::generic_category()));
+}
+
+// Create a file that must not exist yet. Only the owner can open a private one.
+FilePtr create_file(const char *what, const fs::path &path, bool private_file) {
+    errno = 0;
+#ifdef _WIN32
+    (void)private_file;
+    FilePtr file(std::fopen(path_to_string(path).c_str(), "wbx"), &std::fclose);
+#else
+    const int fd = ::open(
+        path.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, private_file ? 0600 : 0666);
+    FilePtr file(fd < 0 ? nullptr : ::fdopen(fd, "wb"), &std::fclose);
+    if (fd >= 0 && !file)
+        ::close(fd);
+#endif
+    if (!file)
+        throw_errno(what, path);
+    return file;
+}
+
+// With flush, also cut the file to the new length and wait for the disk.
+void write_file(
+    const char *what,
+    const fs::path &path,
+    FilePtr file,
+    const std::string &text,
+    bool flush = false) {
+    errno = 0;
+    if (std::fwrite(text.data(), 1, text.size(), file.get()) != text.size() ||
+        std::fflush(file.get()))
+        throw_errno(what, path);
+    if (flush) {
         fs::resize_file(path, text.size());
-    };
+#ifdef _WIN32
+        const bool failed = ::_commit(::_fileno(file.get())) != 0;
+#else
+        // Some network filesystems have no fsync.
+        const bool failed =
+            ::fsync(::fileno(file.get())) && errno != EINVAL && errno != ENOTSUP;
+#endif
+        if (failed)
+            throw_errno(what, path);
+    }
+    if (std::fclose(file.release()))
+        throw_errno(what, path);
+}
+
+std::string read_file(const char *what, const fs::path &path) {
+    std::string text(fs::file_size(path), '\0');
+    errno = 0;
+    FilePtr file(std::fopen(path_to_string(path).c_str(), "rb"), &std::fclose);
+    if (!file || std::fread(text.data(), 1, text.size(), file.get()) != text.size())
+        throw_errno(what, path);
+    return text;
+}
+
+void verify_file(const char *what, const fs::path &path, const std::string &text) {
+    if (read_file(what, path) != text) {
+        errno = EIO;
+        throw_errno(what, path);
+    }
+}
+
+// Write over an existing file in place. The old content is first saved in the
+// temporary folder, and is put back if the write fails.
+void overwrite_in_place(const fs::path &path, const std::string &content) {
+    const auto old = read_file("Could not read the old session", path);
+    const auto backup =
+        fs::temp_directory_path() / ("xstudio-backup-" + to_string(Uuid::generate()));
+    std::error_code ec;
+
+    constexpr auto no_backup = "Could not back up the old session, nothing was saved";
+    auto backup_file         = create_file(no_backup, backup, true);
     try {
-        write(content);
+        write_file(no_backup, backup, std::move(backup_file), old, true);
+        verify_file(no_backup, backup, old);
     } catch (const std::exception &) {
-        try {
-            write(old);
-        } catch (const std::exception &err) {
-            spdlog::warn("Could not restore {}: {}", path.string(), err.what());
-        }
+        fs::remove(backup, ec);
         throw;
     }
+    spdlog::warn(
+        "Folder of {} is not writable, saving in place, backup in {}",
+        path.string(),
+        backup.string());
+
+    const auto replace = [&](const std::string &text) {
+        constexpr auto what = "Could not write session";
+        errno               = 0;
+        FilePtr file(std::fopen(path_to_string(path).c_str(), "r+b"), &std::fclose);
+        if (!file)
+            throw_errno(what, path);
+        write_file(what, path, std::move(file), text, true);
+        verify_file(what, path, text);
+    };
+    try {
+        replace(content);
+    } catch (const std::exception &err) {
+        try {
+            replace(old);
+        } catch (const std::exception &) {
+            throw std::runtime_error(
+                std::string(err.what()) +
+                ". The file may be damaged, its old content is in " + backup.string());
+        }
+        fs::remove(backup, ec);
+        throw;
+    }
+    fs::remove(backup, ec);
+    if (ec)
+        spdlog::warn("Could not remove {}: {}", backup.string(), ec.message());
 }
 
 // Give the new file the mode of the one it replaces, and the owner and group
@@ -126,7 +217,6 @@ bool write_session_file(const fs::path &path, std::string data, bool overwrite) 
             if (!overwrite)
                 return false;
             if (std::fstream(path, std::ios::in | std::ios::out).is_open()) {
-                spdlog::warn("Folder of {} is not writable, saving in place", path.string());
                 overwrite_in_place(path, content);
                 return true;
             }
@@ -142,14 +232,15 @@ bool write_session_file(const fs::path &path, std::string data, bool overwrite) 
     });
 
     const auto file = temp / "session";
-    std::ofstream out;
-    out.exceptions(std::ios::failbit | std::ios::badbit);
-    out.open(file, std::ios::binary);
-    out.write(content.data(), static_cast<std::streamsize>(content.size()));
-    out.close();
+    constexpr auto what = "Could not write session";
+    std::error_code old_ec;
+    // Set the mode before there is anything to read.
+    auto out = create_file(what, file, overwrite && fs::exists(path, old_ec));
+    if (overwrite)
+        copy_file_access(path, file);
+    write_file(what, file, std::move(out), content);
 
     if (overwrite) {
-        copy_file_access(path, file);
         fs::rename(file, path);
     } else {
         std::error_code ec;
