@@ -2,6 +2,14 @@
 #include <cerrno>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <system_error>
+
+#ifndef _WIN32
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #include <caf/policy/select_all.hpp>
 #include <caf/actor_registry.hpp>
@@ -39,11 +47,92 @@ namespace fs = std::filesystem;
 
 namespace {
 
+// Write over an existing file in place, without truncating it first. If that
+// fails, put the old content back as far as possible.
+void overwrite_in_place(const fs::path &path, const std::string &content) {
+    std::string old(fs::file_size(path), '\0');
+    std::ifstream in(path, std::ios::binary);
+    if (!in.read(old.data(), static_cast<std::streamsize>(old.size())))
+        throw fs::filesystem_error(
+            "Could not read session", path, std::make_error_code(std::errc::io_error));
+    in.close();
+
+    const auto write = [&](const std::string &text) {
+        std::fstream file;
+        file.exceptions(std::ios::failbit | std::ios::badbit);
+        file.open(path, std::ios::in | std::ios::out | std::ios::binary);
+        file.write(text.data(), static_cast<std::streamsize>(text.size()));
+        file.close();
+        fs::resize_file(path, text.size());
+    };
+    try {
+        write(content);
+    } catch (const std::exception &) {
+        try {
+            write(old);
+        } catch (const std::exception &err) {
+            spdlog::warn("Could not restore {}: {}", path.string(), err.what());
+        }
+        throw;
+    }
+}
+
+// Give the new file the mode of the one it replaces, and the owner and group
+// where the system allows it.
+void copy_file_access(const fs::path &from, const fs::path &to) {
+    std::error_code ec;
+    const auto status = fs::status(from, ec);
+    if (ec || !fs::is_regular_file(status))
+        return;
+#ifndef _WIN32
+    struct stat source, target;
+    if (!::stat(from.c_str(), &source) && !::stat(to.c_str(), &target)) {
+        if (source.st_gid != target.st_gid && ::chown(to.c_str(), uid_t(-1), source.st_gid))
+            spdlog::debug("Could not keep the group of {}", from.string());
+        if (source.st_uid != target.st_uid && ::chown(to.c_str(), source.st_uid, gid_t(-1)))
+            spdlog::debug("Could not keep the owner of {}", from.string());
+    }
+#endif
+    if (fs::status(to, ec).permissions() != status.permissions())
+        fs::permissions(to, status.permissions(), ec);
+    if (ec)
+        spdlog::warn("Could not keep the mode of {}: {}", from.string(), ec.message());
+}
+
 // Return false if another writer has already published a new target.
-bool write_session_file(const fs::path &path, const std::string &data, bool overwrite) {
+bool write_session_file(const fs::path &path, std::string data, bool overwrite) {
+    std::string content;
+    if (to_lower(path_to_string(path.extension())) == ".xsz") {
+        std::ostringstream buffer;
+        buffer.exceptions(std::ios::failbit | std::ios::badbit);
+        {
+            zstr::ostream compressed(buffer);
+            compressed << data << '\n' << std::flush;
+        }
+        content = buffer.str();
+    } else {
+        content = std::move(data);
+        content += '\n';
+    }
+
     const auto temp = path.parent_path() / (".xstudio-" + to_string(Uuid::generate()));
-    if (!fs::create_directory(temp))
-        throw std::runtime_error("Could not reserve a temporary directory");
+    std::error_code temp_ec;
+    if (!fs::create_directory(temp, temp_ec)) {
+        // The folder may be read-only while the file itself can be written.
+        const bool denied = temp_ec == std::errc::permission_denied ||
+                            temp_ec == std::errc::operation_not_permitted;
+        std::error_code ec;
+        if (denied && fs::is_regular_file(path, ec)) {
+            if (!overwrite)
+                return false;
+            if (std::fstream(path, std::ios::in | std::ios::out).is_open()) {
+                spdlog::warn("Folder of {} is not writable, saving in place", path.string());
+                overwrite_in_place(path, content);
+                return true;
+            }
+        }
+        throw fs::filesystem_error("Could not reserve a temporary directory", temp, temp_ec);
+    }
 
     auto cleanup = utility::make_scope_guard([&temp] {
         std::error_code ec;
@@ -56,15 +145,11 @@ bool write_session_file(const fs::path &path, const std::string &data, bool over
     std::ofstream out;
     out.exceptions(std::ios::failbit | std::ios::badbit);
     out.open(file, std::ios::binary);
-    if (to_lower(path_to_string(path.extension())) == ".xsz") {
-        zstr::ostream compressed(out);
-        compressed << data << '\n' << std::flush;
-    } else {
-        out << data << '\n';
-    }
+    out.write(content.data(), static_cast<std::streamsize>(content.size()));
     out.close();
 
     if (overwrite) {
+        copy_file_access(path, file);
         fs::rename(file, path);
     } else {
         std::error_code ec;
@@ -125,15 +210,14 @@ class SessionIOActor : public caf::event_based_actor {
                     auto ppath = utility::posix_path_to_uri(utility::uri_to_posix_path(path));
 
                     auto save_path = uri_to_posix_path(ppath);
-                    if (overwrite && update_path && fs::exists(save_path) &&
-                        fs::is_symlink(save_path))
+                    if (overwrite && fs::exists(save_path) && fs::is_symlink(save_path))
 #ifdef _WIN32
                         save_path = fs::canonical(save_path).string();
 #else
                         save_path = fs::canonical(save_path);
 #endif
 
-                    if (!write_session_file(save_path, data, overwrite))
+                    if (!write_session_file(save_path, std::move(data), overwrite))
                         return make_error(xstudio_error::file_exists);
 
                     const std::string t = utility::to_string(utility::sysclock::now());
