@@ -3933,15 +3933,20 @@ void TimelineActor::export_otio_as_string(caf::typed_response_promise<std::strin
                                     *sys, source.actor(), json_store::get_json_atom_v);
                                 const auto shared_uri = properties.is_object()
                                     ? properties.value("shared_source_uri", std::string{}) : std::string{};
-                                const auto legacy_root = uri.scheme() == "file"
+                                auto legacy_root = uri.scheme() == "file"
                                     ? local_path.find("/_Volumes/") : std::string::npos;
                                 const bool legacy_copy = legacy_root != std::string::npos;
                                 const auto original = caf::make_uri(shared_uri);
+                                // The property marks a copy from any other root.
+                                if (!legacy_copy && !shared_uri.empty())
+                                    legacy_root = local_path.find("/_");
                                 if (original)
                                     target_url = target_url_of(*original);
-                                else if (legacy_copy)
+                                else if (legacy_root != std::string::npos)
                                     target_url = target_url_of(posix_path_to_uri(
                                         "/" + local_path.substr(legacy_root + 2), false, false));
+                                else if (!shared_uri.empty())
+                                    target_url.clear();
                                 if (!shared_uri.empty() || legacy_copy) {
                                     const auto owner = request_receive<UuidActor>(
                                         *sys, citem.actor(), playlist::get_media_atom_v);
@@ -3957,7 +3962,8 @@ void TimelineActor::export_otio_as_string(caf::typed_response_promise<std::strin
                                                 media::media_reference_atom_v);
                                             const auto shared = uri_to_posix_path(ref.uri(), false);
                                             const bool matches = !original
-                                                ? ref.uri().scheme() == "file" && shared.find("/Volumes/") == 0 &&
+                                                ? ref.uri().scheme() == "file" && shared.size() > 1 &&
+                                                      (!shared_uri.empty() || shared.find("/Volumes/") == 0) &&
                                                       ends_with(local_path, "/_" + shared.substr(1))
                                                 : to_string(ref.uri()) == shared_uri;
                                             if (!matches || ref.container() != local.container())
