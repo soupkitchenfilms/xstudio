@@ -2079,6 +2079,33 @@ void MediaSourceActor::send_stream_metadata_to_stream_actors(const utility::Json
     }
 }
 
+// Copy the transform of this source, and the rotation and pixel aspect of its
+// image stream. All awaits, so no edit through this actor lands in between.
+void MediaSourceActor::copy_transforms(
+    const caf::actor &copy, std::function<void()> done, std::function<void(const error &)> fail) {
+    const auto entry = media_streams_.find(base_.current(MT_IMAGE));
+    if (entry == media_streams_.end())
+        return fail(make_error(xstudio_error::error, "No image stream"));
+    const auto stream = entry->second;
+    mail(transform_matrix_atom_v, base_.transform())
+        .request(copy, infinite)
+        .await([=](bool) {
+            mail(transform_matrix_atom_v).request(stream, infinite)
+                .await([=](const Imath::M44f &transform) {
+                    mail(get_stream_detail_atom_v).request(stream, infinite)
+                        .await([=](const StreamDetail &detail) {
+                            mail(current_media_stream_atom_v, MT_IMAGE).request(copy, infinite)
+                                .await([=](const UuidActor &target) {
+                                    anon_mail(detail).send(target.actor());
+                                    mail(transform_matrix_atom_v, transform)
+                                        .request(target.actor(), infinite)
+                                        .await([=](bool) { done(); }, fail);
+                                }, fail);
+                        }, fail);
+                }, fail);
+        }, fail);
+}
+
 void MediaSourceActor::verify_local_copy(
     caf::typed_response_promise<UuidUuidActor> rp, const caf::actor &hook,
     const caf::actor &owner, const MediaReference &original, uint64_t revision,
@@ -2090,6 +2117,18 @@ void MediaSourceActor::verify_local_copy(
     auto fail = [=](const error &err) mutable {
         send_exit(copy.actor(), caf::exit_reason::user_shutdown);
         rp.deliver(err);
+    };
+    auto attach = [=]() mutable {
+        // Defer reference edits until the parent has committed its selection.
+        const UuidUuidActor candidate(base_.uuid(), copy);
+        mail(media_hook::gather_media_sources_atom_v, candidate)
+            .request(owner, infinite)
+            .await([=](bool attached) mutable {
+                if (attached)
+                    rp.deliver(candidate);
+                else
+                    discard();
+            }, fail);
     };
     mail(media_hook::gather_media_sources_atom_v, original, true)
         .request(hook, infinite)
@@ -2111,17 +2150,7 @@ void MediaSourceActor::verify_local_copy(
                                     [=](bool stored) mutable {
                                         if (!stored)
                                             return discard();
-                                        // Defer reference edits until the parent has
-                                        // committed its selection.
-                                        const UuidUuidActor candidate(base_.uuid(), copy);
-                                        mail(media_hook::gather_media_sources_atom_v, candidate)
-                                            .request(owner, infinite)
-                                            .await([=](bool attached) mutable {
-                                                if (attached)
-                                                    rp.deliver(candidate);
-                                                else
-                                                    discard();
-                                            }, fail);
+                                        copy_transforms(copy.actor(), attach, fail);
                                     },
                                     fail);
                         },

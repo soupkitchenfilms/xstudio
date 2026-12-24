@@ -195,6 +195,8 @@ class MediaSourceActor : public caf::event_based_actor {
                            const utility::MediaReference &original, uint64_t revision,
                            const std::pair<utility::Uuid, utility::Uuid> &streams,
                            const caf::uri &local, const utility::UuidActor &copy);
+    void copy_transforms(const caf::actor &copy, std::function<void()> done,
+                         std::function<void(const caf::error &)> fail);
 
     void build_media_streams(
         caf::typed_response_promise<bool> rp,
