@@ -65,6 +65,8 @@ struct CallbackState {
 // state until execute has released the GIL and signalled completion.
 static std::vector<std::weak_ptr<CallbackState>> callback_states;
 static bool callbacks_stopped = false;
+// Every Link that exists. Changed only with the GIL held.
+static std::vector<py_context *> live_contexts;
 
 class ExitMonitor: public caf::event_based_actor {
   public:
@@ -207,16 +209,10 @@ struct LinkMailbox {
 
     explicit LinkMailbox(actor_system &system) : self(system), handle(self) {}
 
-    static inline std::vector<std::weak_ptr<LinkMailbox>> sessions;
     static std::shared_ptr<LinkMailbox> open(actor_system &system) {
         if (callbacks_stopped)
             throw std::runtime_error("Python links have stopped");
-        auto box = std::make_shared<LinkMailbox>(system);
-        sessions.erase(std::remove_if(sessions.begin(), sessions.end(),
-                                      [](const auto &entry) { return entry.expired(); }),
-                       sessions.end());
-        sessions.push_back(box);
-        return box;
+        return std::make_shared<LinkMailbox>(system);
     }
 
     const std::shared_ptr<ExitState> exit_state = std::make_shared<ExitState>();
@@ -239,8 +235,15 @@ struct LinkMailbox {
         closed = true;
         if (reading)
             anon_mail(wake).send(handle);
+        else
+            end_actor();
         changed.notify_all();
     }
+
+    // CAF waits at exit for every scoped actor, hidden or not. Python may never
+    // free a Link that a daemon thread holds, so do not leave this to the
+    // destructor. Call with the mutex held and no reader.
+    void end_actor() { self->cleanup(caf::exit_reason::normal, nullptr); }
 
     std::unique_lock<std::timed_mutex> admit(Deadline deadline) {
         std::unique_lock lock(mutex, std::defer_lock);
@@ -346,6 +349,8 @@ struct LinkMailbox {
             auto finished = xstudio::utility::make_scope_guard([&] {
                 lock.lock();
                 reading = false;
+                if (closed)
+                    end_actor();
                 changed.notify_all();
             });
             if (deadline) {
@@ -361,13 +366,12 @@ struct LinkMailbox {
 
 bool py_context::shutdown_callbacks() {
     callbacks_stopped = true;
-    for (const auto &entry : LinkMailbox::sessions)
-        if (auto box = entry.lock())
-            box->close();
     std::vector<std::shared_ptr<CallbackState>> states;
     for (const auto &entry : callback_states)
         if (auto state = entry.lock())
             states.push_back(std::move(state));
+    for (auto *context : live_contexts)
+        context->retire_session();
     for (const auto &state : states)
         state->close();
     const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
@@ -392,10 +396,13 @@ static actor_system &link_system(int argc, char **argv) {
 py_context::py_context(int argc, char **argv)
     : py_config(argc, argv),
       system_(link_system(argc, argv)),
-      control_(system_),
-      mailbox_(LinkMailbox::open(system_)) {}
+      mailbox_(LinkMailbox::open(system_)) {
+    live_contexts.push_back(this);
+}
 
 py_context::~py_context() {
+    live_contexts.erase(
+        std::remove(live_contexts.begin(), live_contexts.end(), this), live_contexts.end());
     if (auto callbacks = retire_session())
         callbacks->close();
 }
@@ -835,10 +842,10 @@ void py_context::py_remove_message_callback(const xstudio::utility::Uuid &id) {
 std::shared_ptr<CallbackState> py_context::retire_session() {
     mailbox_->close();
     if (exit_monitor_)
-        control_->send_exit(exit_monitor_, caf::exit_reason::user_shutdown);
+        anon_send_exit(exit_monitor_, caf::exit_reason::user_shutdown);
     exit_monitor_ = actor();
     if (message_callback_handler_actor_)
-        control_->send_exit(message_callback_handler_actor_, caf::exit_reason::user_shutdown);
+        anon_send_exit(message_callback_handler_actor_, caf::exit_reason::user_shutdown);
     message_callback_handler_actor_ = actor();
     return std::move(callbacks_);
 }
@@ -857,6 +864,8 @@ void py_context::disconnect() {
 
 bool py_context::connect_remote(std::string host, uint16_t port) {
     disconnect();
+    if (callbacks_stopped)
+        throw std::runtime_error("Python links have stopped");
 
     // This will be null in xstudio_python case, but we expect that
     embedded_python_actor_ =
@@ -877,6 +886,8 @@ bool py_context::connect_remote(std::string host, uint16_t port) {
 bool py_context::connect_local(caf::actor actor) {
 
     disconnect();
+    if (callbacks_stopped)
+        throw std::runtime_error("Python links have stopped");
 
     // This will be null in xstudio_python case, but we expect that
     embedded_python_actor_ =

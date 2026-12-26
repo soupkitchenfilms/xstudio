@@ -95,7 +95,6 @@ class py_context : public py_config {
 
     actor_system &system_;
 
-    scoped_actor control_;
     std::shared_ptr<LinkMailbox> mailbox_;
     actor remote_;
     actor embedded_python_actor_;
